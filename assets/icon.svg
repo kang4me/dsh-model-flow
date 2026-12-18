@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" role="img" aria-label="ModelFlow">
+  <defs>
+    <linearGradient id="flow" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#1B95FF"/>
+      <stop offset=".58" stop-color="#3157F6"/>
+      <stop offset="1" stop-color="#4431CF"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#flow)"/>
+  <path d="M12 44l10-23q2-5 4 0l5 13q2 5 4 0l6-14q2-4 4 1l3 8" stroke-width="7" stroke="#fff" fill="none" stroke-linecap="round"/>
+  <circle cx="52" cy="43" r="5" fill="#65F8DF"/>
+</svg>
