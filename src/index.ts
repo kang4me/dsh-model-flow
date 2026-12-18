@@ -1,0 +1,60 @@
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { endpoint, providerId } from './shared.js'
+import { InputError, Store } from './store.js'
+import { Router } from './router.js'
+
+interface Host {
+  profileContext: { dir: string }
+  llm: LlmRuntime
+  connection: { fetch: { register(route: {
+    path: string; methods: string[]; requestBody: 'buffered'; fetch(request: Request): Promise<Response>
+  }): () => Promise<void> } }
+  inject(keys: string[], fn: (ctx: Host) => void): void
+  on(event: 'llm/models-updated' | 'llm/adapters-updated', fn: (provider?: string) => void): void
+  on(event: 'agent/request-error', fn: (
+    info: { provider: string; failure: { code: string }; signal: AbortSignal },
+    next: () => Promise<unknown>) => Promise<unknown>): void
+  emit(event: 'llm/models-updated', provider: string): void
+}
+
+export const name = providerId
+export const inject = ['llm', 'profileContext']
+
+export function apply(ctx: Host) {
+  const store = Store.forProfile(ctx.profileContext.dir)
+  const router = new Router(ctx.llm, store)
+  ctx.llm.registerAdapter([providerId], router)
+  ctx.on('agent/request-error', async ({ provider, failure, signal }, next) => {
+    if (provider === providerId && failure.code === 'ROUTER_FAILOVER' && router.canRetry(signal))
+      return { kind: 'retry' }
+    return next()
+  })
+  ctx.on('llm/adapters-updated', () => router.invalidate())
+  ctx.on('llm/models-updated', id => { if (id !== providerId) router.invalidate() })
+
+  // The shared connection handles Web and Desktop transport and enforces owner access.
+  ctx.inject(['connection'], scope => {
+    scope.connection.fetch.register({
+      path: endpoint, methods: ['POST'], requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          if (request.headers.get('content-type')?.split(';')[0] !== 'application/json')
+            throw new InputError('需要 JSON 请求')
+          const input = await request.json()
+          if (input?.action === 'read') return Response.json(await router.snapshot(input.refresh === true))
+          const save = input?.action === 'save' && input.group && typeof input.group === 'object'
+          const remove = input?.action === 'remove' && typeof input.id === 'string' && input.id
+          if (!save && !remove) throw new InputError('无效操作')
+          const { models } = await router.snapshot()
+          store.edit(input.revision, save ? input.group : input.id, models)
+          ctx.emit('llm/models-updated', providerId)
+          return Response.json(await router.snapshot())
+        } catch (error) {
+          if (error instanceof InputError || error instanceof SyntaxError)
+            return Response.json({ error: error instanceof InputError ? error.message : '无效的 JSON' }, { status: 400 })
+          return Response.json({ error: '调度数据读写失败，请检查配置目录' }, { status: 500 })
+        }
+      },
+    })
+  })
+}
