@@ -29,7 +29,7 @@ export function errorDetail(message: string): string {
 export function appendEvent(events: EventRow[], event: EventRow) {
   const i = events.findIndex(r => r.groupId === event.groupId && r.provider === event.provider && r.model === event.model)
   const last = events[i]
-  if (last && last.kind === event.kind && last.code === event.code && last.detail === event.detail
+  if (last && last.kind === event.kind && last.pause === event.pause && last.code === event.code && last.detail === event.detail
     && last.next?.provider === event.next?.provider && last.next?.model === event.next?.model
     && (event.kind === 'success' || event.at - last.at <= 300_000)) {
     event.count = (last.count ?? 1) + 1

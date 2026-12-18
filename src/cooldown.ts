@@ -1,3 +1,5 @@
+import type { PauseReason } from './shared.js'
+
 type Fields = Record<string, unknown>
 
 const limitCodes = new Set([
@@ -43,14 +45,37 @@ function retryTime(headers: unknown, now: number): number {
   return /GMT$/i.test(text) ? Date.parse(text) : NaN
 }
 
-/** Return the latest advertised deadline, or undefined for a non-limit failure. */
-export function cooldownUntil(failure: unknown, now: number, fallbackSeconds: number): number | undefined {
+// Only explicit model or account problems should interrupt automatic retries.
+function pauseReason(text: string): PauseReason | undefined {
+  if (/\b(?:model_not_found|unknown_model|model_not_exist|model_disabled|model_deprecated)\b/i.test(text)
+    || /\b(?:unknown model|model(?:\s+[\x60'"\w./:-]+)?\s+(?:was |is )?(?:not found|does not exist|disabled|decommissioned))\b/i.test(text)
+    || /模型(?:已在网关中关闭|已关闭|已下线|不存在|未找到)|模型\s*[\w./:-]+\s*(?:不存在|已下线)|找不到(?:该|指定的?)?模型|不存在[：:].{1,160}(?:目录里相近的模型|GET \/v1\/models)/i.test(text))
+    return 'missing'
+  if (/(?:所有|全部).{0,20}(?:账号|账户).{0,16}(?:限制器|限额规则).{0,8}(?:拦下|拦截|阻止)|限制器.{0,50}无(?:可用)?账号可转发/.test(text))
+    return 'restricted'
+  if (/^(?:quota|account_quota|(?:account_|token_|user_)?quota_exceeded|billing_hard_limit_reached|insufficient_funds)$/i.test(text)
+    || /\binsufficient[ _-]+(?:(?:user|account|token)[ _-]+)?(?:quota|balance|credits?)\b|\bout of (?:credits?|budget)\b|credit balance is too low/i.test(text)
+    || /\b(?:balance|credits?|tokens?|quota|budget)[ _-]+(?:exhausted|depleted)\b|\bexceeded (?:your |the )?current quota\b/i.test(text)
+    || /(?:余额|额度|配额|点数|tokens?)\s*(?:已|已经)?(?:耗尽|用尽|用完|不足|为零)|(?:令牌|用户|账户|账号|token)配额(?:已)?超限|(?:每日|每月|周期|本月|今日).{0,12}(?:额度|用量|配额)(?:已达上限|超限)/i.test(text))
+    return 'quota'
+}
+
+/** Limit deadline, reason to pause until manual recovery, or undefined for a normal failure. */
+export function retryPolicy(failure: unknown, now: number, fallbackSeconds: number): number | PauseReason | undefined {
   let limited = false
+  let shortWindow = false
+  let pause: PauseReason | undefined
   let until = now
   function inspect(value: unknown, depth: number) {
     if (!value || depth > 4) return
     if (typeof value === 'string' && /^(?:HTTP\s+)?429\b/i.test(value.trim())) limited = true
     const data = fields(value)
+    for (const text of [data.code, data.type, typeof value === 'string' && !Object.keys(data).length ? value : null]) {
+      if (typeof text !== 'string') continue
+      if (/\b(?:per (?:second|minute)|[tr]pm|[tr]ps)\b|每(?:秒|分钟)/i.test(text)) shortWindow = true
+      const reason = pauseReason(text)
+      if (reason === 'missing' || !pause) pause = reason
+    }
     if (Number(data.status) === 429 || Number(data.upstream_code) === 429
       || limitCodes.has(String(data.code)) || limitCodes.has(String(data.type))) limited = true
 
@@ -62,11 +87,15 @@ export function cooldownUntil(failure: unknown, now: number, fallbackSeconds: nu
     ]) {
       if (deadline > until && deadline <= 8.64e15) until = Math.ceil(deadline)
     }
-    for (const key of ['failure', 'error', 'message', 'body']) inspect(data[key], depth + 1)
+    for (const key of ['failure', 'error', 'message', 'body', 'detail', 'error_description', 'cause']) inspect(data[key], depth + 1)
   }
   const root = fields(failure)
-  if (root.code === 'ABORTED' || root.code === 'AUTH' || root.status === 401 || root.status === 403) return
+  if (root.code === 'ABORTED') return
   inspect(failure, 0)
-  if (!limited) return
+  if (pause === 'missing') return pause
+  // Some adapters normalize per-minute quota limits to QUOTA as well.
+  if (pause === 'quota' && shortWindow) return until > now ? until : now + fallbackSeconds * 1000
+  if (pause) return until > now ? until : pause
+  if (!limited || root.code === 'AUTH' || root.status === 401 || root.status === 403) return
   return until > now ? until : now + fallbackSeconds * 1000
 }

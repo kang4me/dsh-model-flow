@@ -1,9 +1,10 @@
 {
   "name": "dsh-model-flow",
-  "version": "0.0.1",
-  "description": "ModelFlow 模型调度 · 多平台优先回切、轮询与异常切换",
+  "version": "0.0.2",
+  "description": "ModelFlow 模型调度 · 优先级回切、可自定义权重的轮询与调用统计",
   "icon": "./assets/icon.png",
   "author": "kang4me",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kang4me/dsh-model-flow.git"

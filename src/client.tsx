@@ -26,6 +26,7 @@ async function request(body: object): Promise<Snapshot> {
 const api: RouterApi = {
   read: refresh => request({ action: 'read', refresh }),
   save: (group, revision) => request({ action: 'save', group, revision }),
+  release: (route, expected) => request({ action: 'release', route, expected }),
   remove: (id, revision) => request({ action: 'remove', id, revision }),
 }
 

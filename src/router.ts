@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import type { GenerateOptions, LlmFailure, LlmAdapter, LlmResolvedModelInfo, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { providerId, routeKey, type EventRow, type Group, type Model, type Route, type Snapshot, type Status } from './shared.js'
+import { providerId, routeKey, type Candidate, type EventRow, type Group, type Model, type Route, type Snapshot, type Status } from './shared.js'
 import { appendEvent, errorDetail } from './history.js'
-import { cooldownUntil } from './cooldown.js'
+import { retryPolicy } from './cooldown.js'
 import type { Store } from './store.js'
 
 type Runtime = Pick<LlmRuntime, 'listModels' | 'listProviders' | 'resolveModelInfo' | 'stream'>
@@ -64,15 +65,15 @@ export class Router implements LlmAdapter {
   async snapshot(refresh = false): Promise<Snapshot> {
     if (refresh) this.invalidate()
     const catalog = await this.directory()
-    const { groups, revision, events, deadlines } = this.store.state
+    const { groups, revision, events, deadlines, pauses, stats } = this.store.state
     const status: Record<string, Status> = {}
     for (const route of groups.flatMap(g => g.routes)) {
       const k = routeKey(route)
       const last = events.find(e => routeKey(e) === k && e.kind !== 'aborted')
-      status[k] = { active: this.active.get(k) ?? 0, until: deadlines[k],
-        error: last?.kind === 'error' ? last.code : undefined }
+      status[k] = { active: this.active.get(k) ?? 0, until: deadlines[k], pause: pauses[k],
+        error: deadlines[k] && last?.kind === 'error' ? last.code : undefined }
     }
-    return { ...catalog, groups, revision, events, status }
+    return { ...catalog, groups, revision, events, status, stats }
   }
 
   providerInfo() { return { id: providerId, name: 'ModelFlow' } }
@@ -92,7 +93,8 @@ export class Router implements LlmAdapter {
   async listModels() {
     return this.store.state.groups.filter(g => g.routes.some(r => r.enabled))
       .map(g => ({ provider: providerId, id: g.id, name: g.name,
-        description: g.strategy === 'priority' ? '优先级 · 自动回切' : '轮询 · 跳过冷却模型' }))
+        description: g.strategy === 'priority' ? '优先级 · 自动回切'
+          : g.strategy === 'weighted-round-robin' ? '轮询 · 自定义权重' : '轮询 · 跳过冷却模型' }))
   }
 
   private async candidates(group: Group) {
@@ -104,7 +106,7 @@ export class Router implements LlmAdapter {
     const group = this.store.state.groups.find(g => g.id === id)
     const result: LlmResolvedModelInfo = { provider, id, name: group?.name ?? id }
     if (!group) return result
-    const routes = await this.candidates(group)
+    const routes = (await this.candidates(group)).filter(r => !this.store.state.pauses[routeKey(r)])
     signal?.throwIfAborted()
     const infos = await Promise.all(routes.map(r =>
       this.llm.resolveModelInfo(r.provider, r.model, signal).catch(() => undefined)))
@@ -127,14 +129,36 @@ export class Router implements LlmAdapter {
 
   private available(route: Route) {
     const key = routeKey(route)
+    if (this.store.state.pauses[key]) return false
     const until = this.store.state.deadlines[key]
     // Only one real request probes a route whose cooldown has just expired.
     return !until || (until <= this.now() && !this.active.has(key))
   }
 
-  private choose(group: Group, routes: Route[], tried: Set<string>) {
-    const { cursors } = this.store.state
-    const rotate = group.strategy === 'round-robin'
+  private choose(group: Group, routes: Candidate[], tried: Set<string>) {
+    const { cursors, scores } = this.store.state
+    // Equal weights use the same cursor, including when a cooling route rejoins.
+    if (group.strategy === 'weighted-round-robin' && routes.some(r => r.weight !== routes[0].weight)) {
+      const eligible = routes.filter(r => !tried.has(routeKey(r)) && this.available(r))
+      // Start a new smooth cycle when eligibility changes; no catch-up bursts after cooldown.
+      const previous = scores[group.id] ?? {}
+      const resume = Object.keys(previous).length === eligible.length && eligible.every(r => routeKey(r) in previous)
+      const current: Record<string, number> = resume ? previous : {}
+      scores[group.id] = current
+      if (!eligible.length) return
+      let best = eligible[0]
+      let total = 0
+      for (const route of eligible) {
+        const key = routeKey(route)
+        const weight = route.weight ?? 1
+        total += weight
+        current[key] = (current[key] ?? 0) + weight
+        if (current[key] > current[routeKey(best)]) best = route
+      }
+      current[routeKey(best)] -= total
+      return identity(best)
+    }
+    const rotate = group.strategy !== 'priority'
     const start = rotate ? cursors[group.id] ?? 0 : 0
     for (let n = 0; n < routes.length; n++) {
       const i = (start + n) % routes.length
@@ -152,12 +176,30 @@ export class Router implements LlmAdapter {
       const detail = last ? '，最后错误：' + errorLabel(last) : ''
       return failure(last?.code ?? 'ROUTER_COOLDOWN', '模型调度：暂无可用模型' + detail + '，最早恢复时间 ' + time)
     }
+    if (routes.some(r => this.store.state.pauses[routeKey(r)])) {
+      const detail = last ? '，最后错误：' + errorLabel(last) : ''
+      return failure(last?.code ?? 'ROUTER_PAUSED', '模型调度：候选已暂停' + detail + '，请检查额度或模型 ID，修复后在「模型调度」中手动恢复')
+    }
     return failure('ROUTER_UNAVAILABLE', '模型调度：没有可用模型，请检查模型目录、启用状态或稍后重试')
   }
 
-  private record(event: EventRow) {
+  private record(event: EventRow, elapsed: number) {
     const state = this.store.state
-    if (state.groups.some(g => g.id === event.groupId)) appendEvent(state.events, event)
+    const group = state.groups.find(g => g.id === event.groupId)
+    if (group) appendEvent(state.events, event)
+    const key = routeKey(event)
+    if (group?.routes.some(r => routeKey(r) === key)) {
+      const stats = state.stats[event.groupId] ??= {}
+      const row = stats[key] ??= { calls: 0, success: 0, limited: 0, errors: 0, aborted: 0, durationMs: 0 }
+      row.calls++
+      if (event.kind === 'aborted') row.aborted++
+      else {
+        row.durationMs += Math.max(0, elapsed)
+        if (event.kind === 'success') row.success++
+        else if (event.kind === 'limit') row.limited++
+        else row.errors++
+      }
+    }
     // A disk error must not turn a successful tool call into a replayable failure.
     try { this.store.persist() }
     catch { console.warn('[dsh-model-flow] 无法保存调度记录与冷却状态，请检查配置目录写权限') }
@@ -187,6 +229,7 @@ export class Router implements LlmAdapter {
       const key = routeKey(route)
       tried.add(key)
       this.active.set(key, (this.active.get(key) ?? 0) + 1)
+      const started = this.now()
       let emitted = false
       const buffered: StreamChunk[] = []
       let finish: Finish = failure('ROUTER_EMPTY', '模型未返回结束标记')
@@ -215,7 +258,7 @@ export class Router implements LlmAdapter {
         else this.active.delete(key)
       }
 
-      const { deadlines, groups } = this.store.state
+      const { deadlines, pauses, groups } = this.store.state
       const at = this.now()
       const event: EventRow = { groupId: group.id, ...route, at, kind: 'success' }
       const reason = finish.reason
@@ -223,16 +266,24 @@ export class Router implements LlmAdapter {
         event.kind = 'aborted'
         finish = cancelled()
       } else if (reason.kind === 'error' || reason.kind === 'aborted') {
-        const until = cooldownUntil(reason.failure, at, group.fallbackSeconds)
+        const policy = retryPolicy(reason.failure, at, group.fallbackSeconds)
         event.code = errorLabel(reason.failure)
         event.detail = errorDetail(reason.failure.message) || event.code
-        event.kind = until ? 'limit' : 'error'
-        event.until = deadlines[key] = Math.max(until ?? at + group.fallbackSeconds * 1000, deadlines[key] ?? 0)
+        event.kind = policy === undefined || policy === 'missing' ? 'error' : 'limit'
+        if (typeof policy === 'string') {
+          event.pause = policy
+          if (groups.some(g => g.routes.some(r => routeKey(r) === key))) {
+            pauses[key] = { reason: policy, id: randomUUID() }
+            delete deadlines[key]
+          }
+        } else if (!pauses[key]) {
+          event.until = deadlines[key] = Math.max(policy ?? at + group.fallbackSeconds * 1000, deadlines[key] ?? 0)
+        }
         if (groups.includes(group)) event.next = this.choose(group, routes, tried)
         if (!event.next) finish = this.exhausted(routes, reason.failure)
       } else if (deadlines[key] <= at) delete deadlines[key]
 
-      this.record(event)
+      this.record(event, at - started)
       if (!event.next) {
         if (event.kind === 'success') yield* buffered
         yield finish

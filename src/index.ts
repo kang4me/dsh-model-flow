@@ -42,6 +42,10 @@ export function apply(ctx: Host) {
             throw new InputError('需要 JSON 请求')
           const input = await request.json()
           if (input?.action === 'read') return Response.json(await router.snapshot(input.refresh === true))
+          if (input?.action === 'release') {
+            store.release(input.route, input.expected ?? input.until)
+            return Response.json(await router.snapshot())
+          }
           const save = input?.action === 'save' && input.group && typeof input.group === 'object'
           const remove = input?.action === 'remove' && typeof input.id === 'string' && input.id
           if (!save && !remove) throw new InputError('无效操作')

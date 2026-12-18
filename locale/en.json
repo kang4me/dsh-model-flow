@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "ModelFlow",
-    "description": "Group models across providers, route calls by priority or round robin, and automatically switch candidates when a request fails."
+    "description": "Group models across providers, route by priority or round robin with optional weights, and fail over automatically. Clear cooldowns and view call statistics."
   }
 }

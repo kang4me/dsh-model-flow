@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -26,11 +26,13 @@ async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
   await ctx.plugin(LlmRuntime)
   t.after(async () => { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
   const calls: string[] = []
+  const hidden = new Set<string>()
   const time = { now: reset - 12345 }
   const handlers = new Map<string, () => Promise<StreamChunk[]> | StreamChunk[]>()
   class Upstream extends LlmAdapter {
     async listModels(provider: string) {
       if (provider === 'broken') throw new Error('offline')
+      if (hidden.has(provider)) return []
       return [{ provider, id: model, name: 'Flash' }]
     }
     async *stream(options: GenerateOptions) {
@@ -51,8 +53,22 @@ async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
     for await (const chunk of ctx.llm.stream({ ...options, signal })) result.push(chunk)
     return result
   }
-  return { calls, time, handlers, router, run, store, saved, path, ctx, options, models }
+  return { calls, hidden, time, handlers, router, run, store, saved, path, ctx, options, models }
 }
+
+test('catalog refresh skips missing IDs without suspending them or changing the group', async t => {
+  const { hidden, router, store, calls, run } = await setup(t)
+  hidden.add('A')
+  assert.equal((await router.snapshot()).models.length, 3)
+  assert.equal((await router.snapshot(true)).models.length, 2)
+  await run()
+  assert.deepEqual(store.state.pauses, {})
+  assert.equal(store.state.groups[0].routes.length, 3)
+  hidden.clear()
+  assert.equal((await router.snapshot(true)).models.length, 3)
+  await run()
+  assert.deepEqual(calls, ['B', 'A'])
+})
 
 test('real Harness registry: catalog isolation, per-platform 429, precise failback and disk reload', async t => {
   const { calls, run, time, handlers, router, path, ctx, saved } = await setup(t)
@@ -75,17 +91,19 @@ test('real Harness registry: catalog isolation, per-platform 429, precise failba
   assert.equal(new Store(path).state.deadlines[routeKey(routes[0])], undefined)
 })
 
-test('round robin skips a busy route and resumes it in turn', async t => {
-  const { run, calls, handlers, time } = await setup(t, 'round-robin')
-  handlers.set('B', () => [limited])
-  for (let i = 0; i < 4; i++) await run()
-  assert.deepEqual(calls, ['A', 'B', 'C', 'A', 'C'])
-  time.now = reset
-  handlers.clear()
-  await run()
-  await run()
-  assert.deepEqual(calls.slice(-2), ['A', 'B'])
-})
+for (const policy of ['round-robin', 'weighted-round-robin'] as const) {
+  test(policy + ': equal weights skip a busy route and resume it in turn', async t => {
+    const { run, calls, handlers, time } = await setup(t, policy)
+    handlers.set('B', () => [limited])
+    for (let i = 0; i < 4; i++) await run()
+    assert.deepEqual(calls, ['A', 'B', 'C', 'A', 'C'])
+    time.now = reset
+    handlers.clear()
+    await run()
+    await run()
+    assert.deepEqual(calls.slice(-2), ['A', 'B'])
+  })
+}
 
 test('limits are bounded and repeated requests during cooldown send no further upstream calls', async t => {
   const { run, calls, handlers } = await setup(t)
@@ -122,11 +140,17 @@ const missing: StreamChunk = { type: 'finish', reason: { kind: 'error', failure:
   message: '404: {"code":"model_not_found","message":"模型已在网关中关闭: Trae-deepseek-v4.1-flash。完整列表见 GET /v1/models","type":"invalid_request_error"}',
 } } }
 
-for (const policy of ['priority', 'round-robin'] as const) {
+const busy: StreamChunk = { type: 'finish', reason: { kind: 'error', failure: {
+  code: 'SERVER', status: 503, message: '503: service temporarily unavailable',
+} } }
+
+for (const policy of ['priority', 'round-robin', 'weighted-round-robin'] as const) {
   test(policy + ': gateway 404 then server failure continue to C, not a second user request', async t => {
-    const { run, calls, handlers, store, time, router } = await setup(t, policy)
+    const { run, calls, handlers, store, time, router, saved, models } = await setup(t, policy)
+    if (policy === 'weighted-round-robin')
+      store.edit(1, { ...saved, routes: routes.map((r, i) => ({ ...r, weight: [5, 3, 2][i] })) }, models)
     handlers.set('A', () => [{ type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }, missing])
-    handlers.set('B', () => { throw new Error('gateway failed') })
+    handlers.set('B', () => [busy])
     assert.deepEqual(await run(), [stop])
     assert.deepEqual(calls, ['A', 'B', 'C'])
     const { events } = store.state
@@ -134,15 +158,150 @@ for (const policy of ['priority', 'round-robin'] as const) {
     assert.match(events[2].code!, /404.*MODEL_NOT_FOUND/)
     assert.equal(events[2].next?.provider, 'B')
     assert.equal(events[1].next?.provider, 'C')
-    assert.equal((await router.snapshot()).status[routeKey(routes[0])].until, time.now + 60000)
+    const { status } = await router.snapshot()
+    const [a, b] = routes.map(routeKey)
+    assert.equal(status[a].pause?.reason, 'missing')
+    assert.equal(events[2].until, undefined)
+    assert.equal(store.state.deadlines[a], undefined)
+    assert.equal(status[b].until, time.now + 60000)
     await run()
     assert.equal(calls.join(''), 'ABCC')
     handlers.clear()
     time.now += 60000
     await run()
-    assert.equal(calls.join(''), 'ABCCA')
+    assert.equal(calls.join(''), 'ABCCB')
+    store.release(routes[0], status[a].pause!.id)
+    if (policy === 'round-robin') await run() // C follows B, then A re-enters.
+    await run()
+    assert.equal(calls.at(-1), 'A')
   })
 }
+
+test('account restrictions and exhausted credit stay paused across groups, refresh and restart', async t => {
+  const { run, calls, path, store, saved, models, options, handlers, router, ctx, time } = await setup(t)
+  store.edit(1, { ...group, name: 'Other' }, models)
+  handlers.set('A', () => [{ type: 'finish', reason: { kind: 'error', failure: {
+    code: 'SERVER', status: 503, message: '503 所有启用中的账号都被限制器拦下（已跳过 1 个账号），无账号可转发：请检查余额读数与 Token 周期用量',
+  } } }])
+  handlers.set('B', () => [{ type: 'finish', reason: { kind: 'error', failure: {
+    code: 'QUOTA', message: '429: {"error":{"code":"insufficient_quota"}}',
+  } } }])
+  assert.deepEqual(await run(), [stop])
+  const [a, b] = routes.map(routeKey)
+  const snapshot = await router.snapshot(true)
+  const { pauses, deadlines } = store.state
+  assert.equal(pauses[a].reason, 'restricted')
+  assert.equal(pauses[b].reason, 'quota')
+  assert.deepEqual(deadlines, {})
+  for (const key of [a, b]) {
+    assert.deepEqual(snapshot.status[key].pause, pauses[key])
+    assert.equal(snapshot.stats[saved.id][key].limited, 1)
+  }
+  assert.ok(snapshot.events.every(e => e.until === undefined))
+  time.now += 86400000
+  options.model = store.state.groups[1].id
+  const disk = new Store(path)
+  const restored = new Router(ctx.llm, disk, () => time.now)
+  for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+  assert.equal(calls.join(''), 'ABCC')
+  disk.release(routes[0], pauses[a].id)
+  for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+  assert.equal(calls.join(''), 'ABCCAC')
+  assert.throws(() => disk.release(routes[0], pauses[a].id), InputError)
+  assert.notEqual(disk.state.pauses[a].id, pauses[a].id)
+  assert.deepEqual(disk.state.pauses[b], pauses[b])
+})
+
+test('smooth weighted slots split concurrent calls 5:3:2 and continue across restart', async t => {
+  const { run, calls, path, saved, store, models, ctx, options, time } = await setup(t, 'weighted-round-robin')
+  store.edit(1, { ...saved, routes: routes.map((r, i) => ({ ...r, weight: [5, 3, 2][i] })) }, models)
+  await Promise.all([run(), run(), run(), run(), run()])
+  const restored = new Router(ctx.llm, new Store(path), () => time.now)
+  for (let i = 0; i < 5; i++) {
+    for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+  }
+  assert.equal(calls.join(''), 'ABCAABACBA')
+})
+
+test('turning off custom weighting preserves weights but rotates evenly until re-enabled', async t => {
+  const { run, calls, saved, store, models, path } = await setup(t, 'weighted-round-robin')
+  const weighted = routes.map((r, i) => ({ ...r, weight: [5, 3, 2][i] }))
+  store.edit(1, { ...saved, routes: weighted }, models)
+  store.edit(2, { ...store.state.groups[0], strategy: 'round-robin' }, models)
+  const reloaded = new Store(path).state.groups[0]
+  assert.deepEqual(reloaded.routes, weighted)
+  for (let i = 0; i < 6; i++) await run()
+  assert.equal(calls.join(''), 'ABCABC')
+  store.edit(3, { ...reloaded, strategy: 'weighted-round-robin' }, models)
+  for (let i = 0; i < 10; i++) await run()
+  assert.equal(calls.slice(-10).join(''), 'ABCAABACBA')
+})
+
+test('weighted routing validates weights and skips disabled or cooling candidates', async t => {
+  const { store, saved, models, run, handlers, time, calls } = await setup(t, 'weighted-round-robin')
+  for (const weight of [0, 1.5, 101]) {
+    assert.throws(() => store.edit(1, { ...saved, routes: [{ ...routes[0], weight }] }, models), InputError)
+  }
+  store.edit(1, { ...saved, routes: [
+    { ...routes[0], weight: 100 }, { ...routes[1], weight: 100, enabled: false }, routes[2],
+  ] }, models)
+  handlers.set('A', () => [limited])
+  await run()
+  await run()
+  handlers.clear()
+  time.now = reset
+  await run()
+  assert.deepEqual(calls, ['A', 'C', 'C', 'A'])
+})
+
+test('manual release only clears the matching shared deadline, without issuing a request', async t => {
+  const { run, calls, path, store, models, options, handlers, router } = await setup(t)
+  store.edit(1, { ...group, name: 'Other' }, models)
+  handlers.set('A', () => [busy])
+  handlers.set('B', () => [limited])
+  await run()
+  options.model = store.state.groups[1].id
+  await run()
+  const before = new Store(path).state
+  const key = routeKey(routes[0])
+  const until = before.deadlines[key]
+  assert.throws(() => store.release(routes[0], until - 1), InputError)
+  assert.throws(() => store.release(routes[1], until), InputError)
+  store.release(routes[0], until)
+  assert.deepEqual(new Store(path).state, { ...before, deadlines: { [routeKey(routes[1])]: reset } })
+  assert.equal((await router.snapshot()).status[key].error, undefined)
+  assert.deepEqual(calls, ['A', 'B', 'C', 'C'])
+  handlers.clear()
+  await run()
+  assert.deepEqual(calls, ['A', 'B', 'C', 'C', 'A'])
+  assert.equal(store.state.stats[before.groups[0].id][key].errors, 1)
+  assert.equal(store.state.stats[options.model][key].success, 1)
+})
+
+test('per-attempt counters survive history merging and exclude cancelled time', async t => {
+  const { run, path, store, models, handlers, router, saved, time } = await setup(t)
+  handlers.set('A', () => { time.now += 10; return [limited] })
+  handlers.set('B', () => { time.now += 20; return [missing] })
+  handlers.set('C', () => { time.now += 30; return [stop] })
+  await run()
+  await run()
+  assert.equal(store.state.events[0].count, 2)
+  const controller = new AbortController()
+  handlers.set('C', () => { time.now += 40; controller.abort(); return [stop] })
+  await run(controller.signal)
+  const [a, b, c] = routes.map(routeKey)
+  const stats = (await router.snapshot()).stats[saved.id]
+  assert.deepEqual(stats, {
+    [a]: { calls: 1, success: 0, limited: 1, errors: 0, aborted: 0, durationMs: 10 },
+    [b]: { calls: 1, success: 0, limited: 0, errors: 1, aborted: 0, durationMs: 20 },
+    [c]: { calls: 3, success: 2, limited: 0, errors: 0, aborted: 1, durationMs: 60 },
+  })
+  assert.deepEqual(new Store(path).state.stats[saved.id], stats)
+  store.edit(1, { ...saved, routes: [routes[2]] }, models)
+  assert.deepEqual(store.state.stats[saved.id], { [c]: stats[c] })
+  store.edit(2, saved.id, models)
+  assert.equal(store.state.stats[saved.id], undefined)
+})
 
 test('auxiliary calls do not leak partial blocks before switching', async t => {
   const { run, calls, handlers } = await setup(t)
@@ -176,7 +335,10 @@ test('all invalid routes report the failure once with no infinite retries', asyn
   assert.ok(end.type === 'finish' && end.reason.kind === 'error')
   assert.equal(end.reason.failure.code, 'INVALID_REQUEST')
   assert.match(end.reason.failure.message, /404/)
-  await run()
+  const [paused] = await run()
+  assert.ok(paused.type === 'finish' && paused.reason.kind === 'error')
+  assert.equal(paused.reason.failure.code, 'ROUTER_PAUSED')
+  assert.match(paused.reason.failure.message, /恢复/)
   assert.deepEqual(calls, ['A','B','C'])
 })
 
@@ -254,10 +416,16 @@ test('prepared requests cannot silently change destinations after an edit', asyn
 test('legacy group flags are ignored, while disabled candidates remain disabled', async t => {
   const { store, saved, path, router, run, models, calls } = await setup(t)
   const old = { ...saved, enabled: false, routes: [{ ...routes[0], enabled: false }, routes[1]] }
-  store.persist({ ...store.state, groups: [old] })
-  const loaded = new Store(path).state.groups[0]
+  const { revision, events, deadlines, cursors } = store.state
+  writeFileSync(path, JSON.stringify({ revision, events, deadlines, cursors, groups: [old] }))
+  const restored = new Store(path)
+  assert.deepEqual(restored.state.stats, {})
+  assert.deepEqual(restored.state.scores, {})
+  assert.deepEqual(restored.state.pauses, {})
+  const loaded = restored.state.groups[0]
   assert.equal('enabled' in loaded, false)
   assert.equal(loaded.routes[0].enabled, false)
+  assert.equal(loaded.routes[0].weight, 1)
   store.edit(1, old, models)
   assert.equal('enabled' in store.state.groups[0], false)
   assert.equal((await router.listModels())[0].id, saved.id)
