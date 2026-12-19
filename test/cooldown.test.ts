@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { retryPolicy } from '../src/cooldown.js'
+import { failurePlan, matchRule, simulateRule } from '../src/cooldown.js'
+import { ruleTemplates, type Rule } from '../src/shared.js'
+
+const retryPolicy = (error: unknown, at: number, seconds: number) => failurePlan(error, at, seconds).policy
 
 const now = Date.parse('2026-12-17T02:30:00Z')
 const response = {
@@ -77,4 +80,45 @@ test('does not permanently pause transient outages, request size errors, or rate
   ]) assert.equal(retryPolicy(value, now, 60), undefined)
   assert.equal(retryPolicy({ status: 429, message: 'tokens per minute exceeded' }, now, 60), now + 60_000)
   assert.equal(retryPolicy({ code: 'QUOTA', message: 'Quota exceeded for requests per minute' }, now, 60), now + 60_000)
+})
+
+test('draft test uses the first matching provider rule, built-ins and actual reset time', () => {
+  const draft: Rule[] = [
+    { provider: 'A', keyword: 'token', action: 'pause', scope: 'provider' },
+    { provider: '', keyword: 'token', action: 'cooldown', seconds: 120 },
+  ]
+  const before = structuredClone(draft)
+  const feedback = '503: {"error":{"message":"Token 周期受限"}}'
+  assert.equal(simulateRule(draft, 'A', feedback, now, 60).policy, 'custom')
+  assert.equal(simulateRule(draft, 'A', feedback, now, 60).rule?.scope, 'provider')
+  assert.equal(simulateRule(draft, 'B', feedback, now, 60).policy, now + 120000)
+  const reset = '429: ' + JSON.stringify({ message: 'Token', reset_at: now + 90000 })
+  assert.equal(simulateRule(draft, 'A', reset, now, 60).policy, now + 90000)
+  assert.equal(simulateRule([], 'B', '404: {"code":"model_not_found"}', now, 60).policy, 'missing')
+  assert.deepEqual(draft, before)
+})
+
+test('templates match real gateway responses, without overriding a quota reset', () => {
+  const samples = [
+    '429: ' + JSON.stringify(response),
+    '503 所有启用中的账号都被限制器拦下（已跳过 1 个账号），无账号可转发',
+    '404: {"code":"model_not_found","message":"模型已在网关中关闭: Trae-deepseek-v4.1-flash。"}',
+    '不存在: deepseek-v4.1-flash-free（目录里相近的模型: deepseek-web-flash）',
+  ]
+  for (const [i, sample] of samples.entries()) assert.equal(matchRule(ruleTemplates, 'A', sample), ruleTemplates[i])
+  assert.equal(failurePlan(samples[0], now, 60, ruleTemplates[0]).policy, response.reset_at)
+  assert.equal(failurePlan({ status: 429 }, now, 60, ruleTemplates[0]).policy, now + 120000)
+})
+
+test('rules match in order, by exact provider and literal text, with local next-day recovery', () => {
+  const rules: Rule[] = [
+    { provider: 'A', keyword: 'Fail.1', action: 'tomorrow', time: '09:35' },
+    { provider: '', keyword: 'fail', action: 'pause' },
+  ]
+  assert.equal(matchRule(rules, 'A', 'ERR FAIL.1'), rules[0])
+  assert.equal(matchRule(rules, 'B', 'ERR FAIL.1'), rules[1])
+  assert.equal(matchRule(rules, 'A', 'ERR FAILa1'), rules[1])
+  const at = new Date(2026, 11, 31, 10, 40).getTime()
+  assert.equal(failurePlan({}, at, 60, rules[0]).policy, new Date(2027, 0, 1, 9, 35).getTime())
+  assert.equal(failurePlan({}, at, 60, rules[1]).policy, 'custom')
 })

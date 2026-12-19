@@ -1,0 +1,93 @@
+.dsh-mf .mf-settings {
+  container: mf-settings / inline-size;
+  margin: auto;
+  width: min(712px, 100vw - 24px);
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  background: var(--mf-bg);
+  color: var(--mf-ink);
+  padding: 0;
+  border: var(--mf-line);
+  border-radius: 12px;
+  box-shadow: 0 12px 36px #0002;
+}
+.dsh-mf .mf-settings::backdrop { background: #0004; }
+.dsh-mf .mf-settings form {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  max-height: calc(100dvh - 26px);
+  padding: 14px 18px;
+}
+.dsh-mf .mf-settings form > h2 { font-size: 16px; }
+.dsh-mf .mf-settings .mf-settings-body {
+  min-height: 0;
+  margin: 12px 0 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 4px 3px;
+}
+.dsh-mf .mf-settings select, .dsh-mf .mf-settings textarea {
+  min-height: 29px;
+  padding: 4px 5px;
+  font: inherit;
+  color: var(--mf-ink);
+  background: var(--mf-card);
+  border: var(--mf-line);
+  border-radius: 6px;
+}
+.dsh-mf .mf-settings select:disabled { opacity: .45; }
+.dsh-mf .mf-settings p { margin-top: 6px; font-size: 12px; }
+.dsh-mf .mf-settings-body > .mf-bar > label:first-of-type { margin-right: 12px; }
+.dsh-mf .mf-group-cooldown, .dsh-mf .mf-rule-heading { margin-top: 14px; padding-top: 14px; border-top: var(--mf-line); }
+.dsh-mf .mf-group-cooldown .mf-bar { margin-bottom: 6px; }
+.dsh-mf .mf-group-cooldown small { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-mf .mf-group-cooldown button { color: var(--mf-accent); padding-inline: 0; }
+.dsh-mf .mf-group-cooldown [aria-invalid="true"] { border-color: var(--mf-error); }
+.dsh-mf .mf-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 6px 8px; }
+.dsh-mf .mf-steps label { font-size: 12px; gap: 4px; }
+.dsh-mf .mf-steps input[type="number"] { width: 68px; padding-inline: 4px; }
+.dsh-mf .mf-rule-heading h2 { margin-right: auto; }
+.dsh-mf .mf-rule-heading select { width: 128px; }
+.dsh-mf .mf-rule {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr 92px 210px auto;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+}
+.dsh-mf .mf-rule-action { display: flex; align-items: center; gap: 5px; }
+.dsh-mf .mf-rule-action select { flex: auto; }
+.dsh-mf .mf-rule-action input[type="time"] { width: 115px; padding: 3px; }
+.dsh-mf .mf-rule-test { margin-top: 10px; border-radius: 6px; font-size: 12px; }
+.dsh-mf .mf-rule-test summary { cursor: pointer; list-style: none; padding: 6px; font-size: 13px; }
+.dsh-mf .mf-rule-test summary::before { content: '›'; display: inline-block; margin-right: 6px; }
+.dsh-mf .mf-rule-test[open] summary::before { transform: rotate(90deg); }
+.dsh-mf .mf-rule-test[open] { padding: 0 8px 8px; }
+.dsh-mf .mf-rule-test textarea { display: block; width: 100%; resize: vertical; margin: 8px 0; }
+.dsh-mf .mf-rule-test select { flex: 1; }
+.dsh-mf .mf-rule-test output { display: block; margin-top: 8px; }
+.dsh-mf .mf-settings-footer { margin-top: 12px; padding-top: 12px; border-top: var(--mf-line); }
+.dsh-mf .mf-settings-footer button:nth-last-child(2) { margin-left: auto; }
+@container mf-settings (max-width: 670px) {
+  .dsh-mf .mf-settings form { padding: 10px; }
+  .dsh-mf .mf-rule { grid-template-columns: 1fr minmax(190px, 1.5fr) auto; padding-top: 8px; border-top: var(--mf-line); }
+  .dsh-mf .mf-keyword { grid-column: 2 / -1; }
+  .dsh-mf .mf-rule-action { grid-column: 2; }
+  .dsh-mf .mf-rule-action input[type="time"] { width: 50%; }
+  .dsh-mf .mf-rule-action input[type="number"] { width: 62px; padding-inline: 3px; }
+  .dsh-mf .mf-rule .mf-actions button { width: 24px; }
+}
+@container mf-settings (max-width: 410px) {
+  .dsh-mf .mf-rule { grid-template-columns: 90px 1fr auto; }
+  .dsh-mf .mf-rule > select:first-child { grid-column: 1 / 3; }
+  .dsh-mf .mf-rule .mf-actions { grid-area: 1 / 3; }
+  .dsh-mf .mf-keyword { grid-column: 1 / -1; }
+  .dsh-mf .mf-rule-action { grid-column: 2 / -1; }
+}
+@container mf-settings (max-width: 380px) {
+  .dsh-mf .mf-rule-heading h2 { flex-basis: 100%; }
+  .dsh-mf .mf-settings-footer { gap: 4px; }
+  .dsh-mf .mf-settings-footer button { padding-inline: 5px; }
+}

@@ -10,6 +10,7 @@ interface Host {
     path: string; methods: string[]; requestBody: 'buffered'; fetch(request: Request): Promise<Response>
   }): () => Promise<void> } }
   inject(keys: string[], fn: (ctx: Host) => void): void
+  effect(start: () => () => void, label: string): void
   on(event: 'llm/models-updated' | 'llm/adapters-updated', fn: (provider?: string) => void): void
   on(event: 'agent/request-error', fn: (
     info: { provider: string; failure: { code: string }; signal: AbortSignal },
@@ -24,6 +25,7 @@ export function apply(ctx: Host) {
   const store = Store.forProfile(ctx.profileContext.dir)
   const router = new Router(ctx.llm, store)
   ctx.llm.registerAdapter([providerId], router)
+  ctx.effect(() => () => router.invalidate(), 'catalog retry')
   ctx.on('agent/request-error', async ({ provider, failure, signal }, next) => {
     if (provider === providerId && failure.code === 'ROUTER_FAILOVER' && router.canRetry(signal))
       return { kind: 'retry' }
@@ -42,15 +44,31 @@ export function apply(ctx: Host) {
             throw new InputError('需要 JSON 请求')
           const input = await request.json()
           if (input?.action === 'read') return Response.json(await router.snapshot(input.refresh === true))
+          if (input?.action === 'efforts') return Response.json(await router.efforts(input.routes))
+          if (input?.action === 'probe') return Response.json(await router.probe(input.route))
+          if (input?.action === 'settings') {
+            store.saveSettings(input.revision, input.settings, input.cooldown)
+            return Response.json(await router.snapshot())
+          }
+          if (input?.action === 'resetStats') {
+            store.resetStats(input.revision, input.id)
+            return Response.json(await router.snapshot())
+          }
+          if (input?.action === 'batchRelease') {
+            store.batchRelease(input.items)
+            return Response.json(await router.snapshot())
+          }
           if (input?.action === 'release') {
             store.release(input.route, input.expected ?? input.until)
             return Response.json(await router.snapshot())
           }
           const save = input?.action === 'save' && input.group && typeof input.group === 'object'
           const remove = input?.action === 'remove' && typeof input.id === 'string' && input.id
-          if (!save && !remove) throw new InputError('无效操作')
-          const { models } = await router.snapshot()
-          store.edit(input.revision, save ? input.group : input.id, models)
+          const importing = input?.action === 'import'
+          if (!save && !remove && !importing) throw new InputError('无效操作')
+          const { models } = await router.snapshot(importing)
+          if (importing) store.importConfig(input.revision, input.config, models)
+          else store.edit(input.revision, save ? input.group : input.id, models)
           ctx.emit('llm/models-updated', providerId)
           return Response.json(await router.snapshot())
         } catch (error) {

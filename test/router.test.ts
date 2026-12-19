@@ -268,7 +268,7 @@ test('manual release only clears the matching shared deadline, without issuing a
   assert.throws(() => store.release(routes[0], until - 1), InputError)
   assert.throws(() => store.release(routes[1], until), InputError)
   store.release(routes[0], until)
-  assert.deepEqual(new Store(path).state, { ...before, deadlines: { [routeKey(routes[1])]: reset } })
+  assert.deepEqual(new Store(path).state, { ...before, deadlines: { [routeKey(routes[1])]: reset }, failures: { [routeKey(routes[1])]: 1 } })
   assert.equal((await router.snapshot()).status[key].error, undefined)
   assert.deepEqual(calls, ['A', 'B', 'C', 'C'])
   handlers.clear()
@@ -294,13 +294,39 @@ test('per-attempt counters survive history merging and exclude cancelled time', 
   assert.deepEqual(stats, {
     [a]: { calls: 1, success: 0, limited: 1, errors: 0, aborted: 0, durationMs: 10 },
     [b]: { calls: 1, success: 0, limited: 0, errors: 1, aborted: 0, durationMs: 20 },
-    [c]: { calls: 3, success: 2, limited: 0, errors: 0, aborted: 1, durationMs: 60 },
+    [c]: { calls: 3, success: 2, limited: 0, errors: 0, aborted: 1, durationMs: 60,
+      successMs: 60, timedSuccesses: 2, lastSuccessAt: time.now - 40, lastSuccessEffort: '' },
   })
   assert.deepEqual(new Store(path).state.stats[saved.id], stats)
   store.edit(1, { ...saved, routes: [routes[2]] }, models)
   assert.deepEqual(store.state.stats[saved.id], { [c]: stats[c] })
   store.edit(2, saved.id, models)
   assert.equal(store.state.stats[saved.id], undefined)
+})
+
+test('timings distinguish first meaningful output from total time across all periods', async t => {
+  const { handlers, options, saved, router, time } = await setup(t)
+  handlers.set('A', () => [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'ok' },
+    stop,
+  ])
+  const signal = new AbortController().signal
+  for await (const chunk of router.stream({ ...options, sessionId: 'timing' as GenerateOptions['sessionId'],
+    signal, toolHistory: { tools: [], updates: [] } })) {
+    if (chunk.type === 'block-start') time.now += 15
+    if (chunk.type === 'text-delta') time.now += 80
+  }
+  const snapshot = await router.snapshot()
+  assert.equal(snapshot.events[0].firstTokenMs, 15)
+  for (const period of [snapshot.stats, snapshot.today, snapshot.week]) {
+    const s = period[saved.id][routeKey(routes[0])]
+    assert.equal(s.firstTokenMs, 15)
+    assert.equal(s.firstTokenCount, 1)
+    assert.equal(s.successMs, 95)
+    assert.equal(s.timedSuccesses, 1)
+    assert.equal(s.lastSuccessAt, time.now)
+  }
 })
 
 test('auxiliary calls do not leak partial blocks before switching', async t => {
@@ -450,4 +476,185 @@ test('group edits enforce revision, reject loops/duplicates, respect order and t
   assert.deepEqual(calls, ['C'])
   store.edit(3, saved.id, models)
   assert.equal((await router.snapshot()).groups.length, 0)
+})
+
+test('adaptive cooldown persists across restart, resets on success and can be disabled', async t => {
+  const { store, time, path, handlers, run, options, ctx } = await setup(t)
+  const key = routeKey(routes[0])
+  handlers.set('A', () => [busy])
+  await run()
+  assert.equal(store.state.deadlines[key], time.now + 60_000)
+  time.now += 60_000
+  const disk = new Store(path)
+  const router = new Router(ctx.llm, disk, () => time.now)
+  const again = async () => { for await (const chunk of router.stream(options)) assert.deepEqual(chunk, stop) }
+  await again()
+  assert.equal(disk.state.deadlines[key], time.now + 300_000)
+  time.now += 300_000
+  handlers.clear()
+  await again()
+  assert.equal(disk.state.failures[key], undefined)
+  handlers.set('A', () => [busy])
+  disk.saveSettings(1, { ...disk.state.settings, adaptive: false })
+  for (let n = 0; n < 2; n++) {
+    await again()
+    time.now += 60_000
+    assert.equal(disk.state.deadlines[key], time.now)
+  }
+})
+
+test('scoped rules change live scheduling, survive restarts and preserve failure categories', async t => {
+  const { store, path, time, handlers, run, calls, router } = await setup(t)
+  store.saveSettings(1, { ...store.state.settings, rules: [
+    { provider: 'A', keyword: 'TEMPORARILY', action: 'pause' },
+    { provider: '', keyword: 'temporarily', action: 'cooldown', seconds: 15 },
+  ] })
+  handlers.set('A', () => { time.now += 11; return [busy] })
+  handlers.set('B', () => { time.now += 12; return [busy] })
+  handlers.set('C', () => { time.now += 13; return [stop] })
+  await run()
+  const [a, b] = routes.map(routeKey)
+  const status = (await router.snapshot()).status
+  assert.equal(status[a].pause?.reason, 'custom')
+  assert.equal(status[b].until, time.now - 13 + 15000)
+  const restored = new Store(path).state
+  assert.deepEqual(restored.settings, store.state.settings)
+  const first = restored.events[2]
+  assert.equal(first.rule, 'TEMPORARILY')
+  assert.equal(first.elapsedMs, 36)
+  assert.deepEqual(first.trace?.map(step => [step.provider, step.kind, step.durationMs]),
+    [['A','error',11], ['B','error',12], ['C','success',13]])
+  handlers.clear()
+  time.now += 15000
+  await run()
+  assert.equal(calls.join(''), 'ABCB')
+})
+
+test('usage snapshots count once including cache; daily windows expire independently of history', async t => {
+  const { saved, store, run, router, path, time, handlers } = await setup(t)
+  const key = routeKey(routes[0])
+  handlers.set('A', () => [
+    { type: 'usage', usage: { inputTokens: 2, outputTokens: 0 } },
+    { type: 'usage', usage: { inputTokens: 5, cacheReadTokens: 7, cacheWriteTokens: 2, outputTokens: 8, reasoningTokens: 4 } },
+    stop,
+  ])
+  time.now = new Date(2026, 11, 20, 12).getTime()
+  await run()
+  time.now = new Date(2026, 11, 26, 12).getTime()
+  await run()
+  const { week, today } = await router.snapshot()
+  assert.equal(today[saved.id][key].inputTokens, 14)
+  assert.equal(today[saved.id][key].outputTokens, 8)
+  assert.equal(week[saved.id][key].totalTokens, 44)
+  assert.equal(new Store(path).state.stats[saved.id][key].calls, 2)
+  time.now = new Date(2026, 11, 27, 12).getTime()
+  assert.equal((await router.snapshot()).week[saved.id][key].totalTokens, 22)
+  assert.deepEqual((await router.snapshot()).today, {})
+  assert.throws(() => store.resetStats(0, saved.id), InputError)
+  store.resetStats(1, saved.id)
+  const state = new Store(path).state
+  assert.deepEqual(state.stats, {})
+  assert.equal(state.events[0].count, 2)
+  assert.deepEqual((await router.snapshot()).week, {})
+})
+
+test('configuration imports append atomically, reject stale or invalid data, ignore IDs and extra fields', async t => {
+  const { store, saved, models, path } = await setup(t)
+  const settings = { adaptive: true, firstTokenSeconds: 10, rules: [
+    { provider: '', keyword: 'budget', action: 'tomorrow' as const, time: '00:05' },
+  ] }
+  const other = { ...saved, name: 'Other', apiKey: 'not-imported' }
+  const input = { version: 1 as const, groups: [other], settings, events: [{ secret: 'not-imported' }] }
+  for (const bad of [
+    { ...settings, firstTokenSeconds: 601 },
+    { ...settings, idleSeconds: -1 },
+    { ...settings, idleSeconds: 601 },
+    { ...settings, idleSeconds: 1.1 },
+    { ...settings, rules: [{ ...settings.rules[0], scope: 'global' as never }] },
+    { ...settings, rules: [{ ...settings.rules[0], keyword: ' ' }] },
+    { ...settings, rules: [{ ...settings.rules[0], keyword: 'Authorization: secret' }] },
+    { ...settings, rules: [{ ...settings.rules[0], time: '24:00' }] },
+  ]) assert.throws(() => store.saveSettings(1, bad), InputError)
+  assert.throws(() => store.importConfig(1, { ...input, groups: [other, saved] }, models), InputError)
+  assert.throws(() => store.importConfig(1, input, []), InputError)
+  assert.equal(store.state.groups.length, 1)
+  assert.equal(store.state.revision, 1)
+  store.importConfig(1, input, models)
+  assert.throws(() => store.saveSettings(1, settings), InputError)
+  const state = new Store(path).state
+  assert.notEqual(state.groups[1].id, saved.id)
+  assert.deepEqual(state.groups[0], saved)
+  assert.deepEqual(state.settings, settings)
+  assert.ok(!JSON.stringify(state).includes('not-imported'))
+})
+
+test('manual probes use only the exact catalog route and do not alter cooldown or statistics', async t => {
+  const { store, router, handlers, run, calls } = await setup(t)
+  handlers.set('A', () => [missing])
+  await run()
+  const before = structuredClone(store.state)
+  await assert.rejects(() => router.probe({ provider: providerId, model }), InputError)
+  await assert.rejects(() => router.probe({ provider: 'A', model: 'bogus' }), InputError)
+  handlers.set('A', () => [{ type: 'text-delta', index: 0, text: 'OK' }, stop])
+  assert.equal((await router.probe(routes[0])).ok, true)
+  assert.deepEqual(calls, ['A','B','A'])
+  assert.deepEqual(store.state, before)
+})
+
+test('default cooldown ladder waits 1/5/10/30/60 minutes, pauses after six and restarts on manual recovery', async t => {
+  const { store, router, handlers, run, calls, path, time } = await setup(t)
+  handlers.set('A', () => [busy])
+  const key = routeKey(routes[0])
+  for (const minutes of [1, 5, 10, 30, 60]) {
+    await run()
+    const until = time.now + minutes * 60000
+    assert.equal(store.state.deadlines[key], until)
+    time.now = until - 1
+    const count = calls.length
+    await run()
+    assert.deepEqual(calls.slice(count), ['B'])
+    time.now = until
+  }
+  await run()
+  const paused = (await router.snapshot()).status[key]
+  assert.equal(paused.failures, 6)
+  assert.equal(paused.pause?.reason, 'exhausted')
+  assert.equal(paused.until, undefined)
+  assert.equal(new Store(path).state.pauses[key].id, paused.pause!.id)
+  time.now += 86_400_000
+  await run()
+  assert.equal(calls.filter(p => p === 'A').length, 6)
+  store.release(routes[0], paused.pause!.id)
+  await run()
+  assert.equal(store.state.deadlines[key], time.now + 60_000)
+  assert.equal(store.state.failures[key], 1)
+})
+
+test('custom steps are validated, persisted, and never replace an explicit upstream reset', async t => {
+  const { store, saved, path, models, time, run, handlers } = await setup(t)
+  for (const steps of [[1], [0,2,3,4,5], [1,4,3,4,5], [1,2,3,4,86401], [1,2,3.5,4,5]])
+    assert.throws(() => store.edit(1, { ...saved, cooldownSteps: steps }, models), InputError)
+  const cooldownSteps = [2, 4, 6, 8, 10]
+  store.edit(1, { ...saved, fallbackSeconds: 2, cooldownSteps }, models)
+  assert.deepEqual(new Store(path).state.groups[0].cooldownSteps, cooldownSteps)
+  const key = routeKey(routes[0])
+  handlers.set('A', () => [limited])
+  await run()
+  assert.equal(store.state.deadlines[key], reset)
+  time.now = reset
+  handlers.set('A', () => [busy])
+  await run()
+  assert.equal(store.state.deadlines[key], reset + 4000)
+})
+
+test('first output timeout falls through to a healthy candidate and keeps the caller signal alive', async t => {
+  const { store, handlers, run, calls } = await setup(t)
+  store.saveSettings(1, { ...store.state.settings, firstTokenSeconds: 1 })
+  const controller = new AbortController()
+  handlers.set('A', () => new Promise(() => {}))
+  assert.deepEqual(await run(controller.signal), [stop])
+  assert.deepEqual(calls, ['A','B'])
+  assert.equal(controller.signal.aborted, false)
+  assert.equal(store.state.events[1].code, 'FIRST_TOKEN_TIMEOUT')
+  assert.deepEqual(store.state.events[1].trace?.map(s => s.kind), ['error','success'])
 })

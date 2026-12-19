@@ -1,4 +1,5 @@
-import type { PauseReason } from './shared.js'
+import type { PauseReason, Rule } from './shared.js'
+import { errorDetail } from './history.js'
 
 type Fields = Record<string, unknown>
 
@@ -60,8 +61,25 @@ function pauseReason(text: string): PauseReason | undefined {
     return 'quota'
 }
 
-/** Limit deadline, reason to pause until manual recovery, or undefined for a normal failure. */
-export function retryPolicy(failure: unknown, now: number, fallbackSeconds: number): number | PauseReason | undefined {
+export function matchRule(rules: Rule[], provider: string, detail: string) {
+  const text = detail.toLowerCase()
+  return rules.find(rule => (!rule.provider || rule.provider === provider) && text.includes(rule.keyword.toLowerCase()))
+}
+
+// Test draft rules against pasted feedback without contacting a provider or writing state.
+export function simulateRule(rules: Rule[], provider: string, message: string, now: number, seconds: number) {
+  const data = fields(message)
+  const status = /^(?:HTTP\s+)?([45]\d\d)\b/i.exec(message.trim())?.[1] ?? data.status
+  const code = fields(data.error).code ?? data.code
+  const detail = [status ? 'HTTP ' + status : '', code, message, errorDetail(message)].join('\n')
+  const rule = matchRule(rules, provider, detail)
+  return { rule, ...failurePlan({ status: Number(status), code, message }, now, seconds, rule) }
+}
+
+// Keep the failure category separate from how long the candidate should be skipped.
+export function failurePlan(failure: unknown, now: number, fallbackSeconds: number, rule?: Rule): {
+  kind: 'error' | 'limit'; policy?: number | PauseReason
+} {
   let limited = false
   let shortWindow = false
   let pause: PauseReason | undefined
@@ -90,12 +108,20 @@ export function retryPolicy(failure: unknown, now: number, fallbackSeconds: numb
     for (const key of ['failure', 'error', 'message', 'body', 'detail', 'error_description', 'cause']) inspect(data[key], depth + 1)
   }
   const root = fields(failure)
-  if (root.code === 'ABORTED') return
+  if (root.code === 'ABORTED') return { kind: 'error' }
   inspect(failure, 0)
-  if (pause === 'missing') return pause
-  // Some adapters normalize per-minute quota limits to QUOTA as well.
-  if (pause === 'quota' && shortWindow) return until > now ? until : now + fallbackSeconds * 1000
-  if (pause) return until > now ? until : pause
-  if (!limited || root.code === 'AUTH' || root.status === 401 || root.status === 403) return
-  return until > now ? until : now + fallbackSeconds * 1000
+  if (root.code === 'AUTH' || root.status === 401 || root.status === 403) limited = false
+  const kind = pause === 'missing' || (!limited && !pause) ? 'error' : 'limit'
+  // Per-minute quota limits can also be classified by adapters as QUOTA.
+  if (pause === 'quota' && shortWindow) pause = undefined
+  if (until > now && (kind === 'limit' || rule)) return { kind, policy: until }
+  if (rule?.action === 'pause') return { kind, policy: pause ?? 'custom' }
+  if (rule?.action === 'cooldown') return { kind, policy: now + rule.seconds! * 1000 }
+  if (rule?.action === 'tomorrow') {
+    const [hours, minutes] = rule.time!.split(':').map(Number)
+    const date = new Date(now)
+    date.setDate(date.getDate() + 1)
+    return { kind, policy: date.setHours(hours, minutes, 0, 0) }
+  }
+  return { kind, policy: pause ?? (kind === 'limit' ? now + fallbackSeconds * 1000 : undefined) }
 }

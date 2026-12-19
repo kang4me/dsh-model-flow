@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react'
 import { Panel } from './Panel.js'
-import { endpoint, providerId, type RouterApi, type Snapshot } from './shared.js'
+import { endpoint, providerId, type RouterApi, type Snapshot, type ProbeResult, type Efforts } from './shared.js'
 
 type Client = {
   slots: {
@@ -10,7 +10,7 @@ type Client = {
   }
 }
 
-async function request(body: object): Promise<Snapshot> {
+async function request<T = Snapshot>(body: object): Promise<T> {
   const transport = (globalThis as { __DSH_TRANSPORT__?: { fetch?: typeof fetch } }).__DSH_TRANSPORT__
   const send = transport?.fetch ?? fetch
   const res = await send(new URL(endpoint.slice(1), document.baseURI).href, {
@@ -24,8 +24,14 @@ async function request(body: object): Promise<Snapshot> {
 }
 
 const api: RouterApi = {
+  saveSettings: (settings, revision, cooldown) => request({ action: 'settings', settings, revision, cooldown }),
+  importConfig: (config, revision) => request({ action: 'import', config, revision }),
+  resetStats: (id, revision) => request({ action: 'resetStats', id, revision }),
+  efforts: routes => request<Efforts>({ action: 'efforts', routes }),
+  probe: route => request<ProbeResult>({ action: 'probe', route }),
   read: refresh => request({ action: 'read', refresh }),
   save: (group, revision) => request({ action: 'save', group, revision }),
+  batchRelease: items => request({ action: 'batchRelease', items }),
   release: (route, expected) => request({ action: 'release', route, expected }),
   remove: (id, revision) => request({ action: 'remove', id, revision }),
 }
