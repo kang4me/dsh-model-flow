@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-flow",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "ModelFlow 模型调度 · 多平台轮询、按规则切换与调用统计",
   "icon": "./assets/icon.png",
   "author": "kang4me",

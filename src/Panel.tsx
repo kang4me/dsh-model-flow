@@ -2,14 +2,15 @@ import { useEffect, useRef, useState } from 'react'
 import { GroupName } from './GroupName.js'
 import { Settings } from './Settings.js'
 import { BatchRelease } from './BatchRelease.js'
-import { effortName, EffortSelect, useEfforts } from './Effort.js'
+import { History } from './CallHistory.js'
+import { Dialog, GroupOrder, Limit, More, TestAll } from './Tools.js'
+import { EffortSelect, useEfforts } from './Effort.js'
 import { useRouteDrag } from './useRouteDrag.js'
-import { addStats, defaultSteps, pauseLabels, routeKey,
-  type EventRow, type Candidate, type Group, type Model, type Route, type RouteStats, type RouterApi, type Snapshot, type Status } from './shared.js'
+import { candidateState, defaultSteps, latestSuccess, pauseLabels, routeKey,
+  type EventRow, type Candidate, type Group, type Model, type Route, type RouterApi, type Snapshot, type Status } from './shared.js'
 import './panel.css'
 
 const blank: Group = { id: '', name: '', strategy: 'priority', fallbackSeconds: defaultSteps[0], routes: [] }
-const outcomes = { success: '调用成功', limit: '限流', error: '调用失败', aborted: '已取消' }
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const label = (r: Route) => r.provider + ' / ' + r.model
 
@@ -20,8 +21,8 @@ function countdown(ms: number) {
   return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map(n => String(n).padStart(2, '0')).join(':')
 }
 
-function State({ status, enabled, missing, next, release }: {
-  next: boolean
+function State({ status, enabled, missing, next, release, cap }: {
+  next: boolean; cap?: number
   status?: Status; enabled: boolean; missing?: string; release: (expected: number | string) => void
 }) {
   const [now, setNow] = useState(Date.now)
@@ -55,6 +56,9 @@ function State({ status, enabled, missing, next, release }: {
   </>
   if (!enabled) return <span>已禁用</span>
   if (missing) return <span className="mf-warn">{missing}</span>
+  const active = status?.active ?? 0
+  if (cap && active >= cap) return <span className="mf-warn">满载 {active}/{cap}</span>
+  if (cap) return <span className="mf-ok">{next ? '下一位' : until ? '待验证' : active ? '使用中' : '可用'} · {active}/{cap}</span>
   if (status?.active) return <span className="mf-active">使用中 × {status.active}{next && ' · 下一位'}</span>
   if (until) return <span className="mf-warn">待验证{next && ' · 下一位'}{failures && <small>{failures}</small>}</span>
   return <span className="mf-ok">{next ? '下一位' : '可用'}</span>
@@ -63,12 +67,13 @@ function State({ status, enabled, missing, next, release }: {
 function Identity({ route, model }: { route: Route; model?: Model }) {
   const provider = model?.providerName || route.provider
   return <div className="mf-id" title={label(route)}>
-    <strong>{provider}{provider !== route.provider && <small> · {route.provider}</small>}</strong>
-    <span title={model?.name}>{route.model}</span>
+    <strong title={provider + (provider === route.provider ? '' : ' · ' + route.provider)}>{provider}{provider !== route.provider && <small> · {route.provider}</small>}</strong>
+    <span title={model?.name && model.name !== route.model ? route.model + ' · ' + model.name : route.model}>{route.model}</span>
   </div>
 }
 
-function Picker({ models, routes, add, refresh, loading }: {
+function Picker({ models, routes, add, refresh, loading, replace, close, swap }: {
+  replace?: Candidate; close: () => void; swap: (route: Route) => void
   models: Model[]; routes: Candidate[]; add: (items: Candidate[]) => void; refresh: () => void; loading: string
 }) {
   const [query, setQuery] = useState('')
@@ -101,7 +106,7 @@ function Picker({ models, routes, add, refresh, loading }: {
   const selected = new Set(routes.map(routeKey))
   const vendors = new Map<string, Model[]>()
   const seen = new Set<string>()
-  if (open && !loading) for (const m of models) {
+  if ((open || replace) && !loading) for (const m of models) {
     const text = [m.provider, m.providerName, m.model, m.name].join(' ').toLowerCase()
     if (!terms.every(term => text.includes(term))) continue
     if (seen.has(routeKey(m))) continue
@@ -110,10 +115,7 @@ function Picker({ models, routes, add, refresh, loading }: {
     if (list) list.push(m)
     else vendors.set(m.provider, [m])
   }
-  return <div className="mf-add" ref={anchor}>
-    <button ref={trigger} aria-expanded={open} aria-haspopup="dialog"
-      onClick={() => { if (!open) refresh(); setQuery(''); setOpen(!open) }}>＋ 添加模型</button>
-    {open && <div className="mf-picker" role="dialog" aria-label="添加模型">
+  const catalog = <>
       <input autoFocus type="search" aria-label="搜索模型" placeholder="搜索厂商或模型"
         value={query} onChange={e => setQuery(e.target.value)} />
       <div className="mf-options">
@@ -125,7 +127,7 @@ function Picker({ models, routes, add, refresh, loading }: {
           return <div role="group" aria-label={name} key={provider}>
             <div className="mf-vendor">
               <div><strong>{name}</strong>{name !== provider && <small>{provider}</small>}</div>
-              {entries.length > 1 && <button title="添加此厂商下匹配的所有未选模型"
+              {!replace && entries.length > 1 && <button title="添加此厂商下匹配的所有未选模型"
                 disabled={!remaining.length} onClick={() => addModels(remaining)}>
                 {remaining.length ? '全部添加 ' + remaining.length : '已全部添加'}
               </button>}
@@ -133,153 +135,24 @@ function Picker({ models, routes, add, refresh, loading }: {
             {entries.map(m => {
               const added = selected.has(routeKey(m))
               return <button key={m.model} disabled={added} title={m.name}
-                onClick={() => addModels([m])}>
-                <span>{m.model}</span><small>{added ? '已添加' : '添加'}</small>
+                onClick={() => replace ? swap({ provider, model: m.model }) : addModels([m])}>
+                <span>{m.model}</span><small>{added ? '已添加' : replace ? '替换' : '添加'}</small>
               </button>
             })}
           </div>
         })}
       </div>
-    </div>}
+  </>
+  return <div className="mf-add" ref={anchor}>
+    <button ref={trigger} aria-expanded={open} aria-haspopup="dialog"
+      onClick={() => { if (!open) refresh(); setQuery(''); setOpen(!open) }}>＋ 添加模型</button>
+    {open && <div className="mf-picker" role="dialog" aria-label="添加模型">{catalog}</div>}
+    {replace && <Dialog title="替换模型" close={close}>
+      <p>{label(replace)} · 保留位置、权重、并发上限和开关。思考强度恢复为跟随会话。</p>
+      {catalog}
+      <div className="mf-bar mf-dialog-actions"><button onClick={close}>取消</button></div>
+    </Dialog>}
   </div>
-}
-
-const pageSize = 6
-const isError = (e: Pick<EventRow, 'kind'>) => e.kind === 'limit' || e.kind === 'error'
-
-const zero: RouteStats = { calls: 0, success: 0, limited: 0, errors: 0, aborted: 0, durationMs: 0 }
-const metrics = ['调用', '成功', '成功率', '平均耗时', '平均首字', '成功全程', '限流', '其他失败', '取消', '输入 Token', '输出 Token', '总 Token']
-const periods = [['stats', '累计'], ['today', '今日'], ['week', '近 7 天']] as const
-const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
-
-function counts(s: RouteStats) {
-  const completed = s.calls - s.aborted
-  const values = [s.calls, s.success, completed ? percent.format(s.success / completed) : '—',
-    completed ? Math.round(s.durationMs / completed) + ' ms' : '—',
-    s.firstTokenCount ? Math.round(s.firstTokenMs! / s.firstTokenCount) + ' ms' : '—',
-    s.timedSuccesses ? Math.round(s.successMs! / s.timedSuccesses) + ' ms' : '—',
-    s.limited, s.errors, s.aborted,
-    s.inputTokens ?? '—', s.outputTokens ?? '—', s.totalTokens ?? '—']
-  return metrics.map((name, i) => <td key={name} data-label={name}>{values[i]}</td>)
-}
-
-function lastSuccess(s?: RouteStats) {
-  if (s?.lastSuccessAt === undefined) return null
-  const date = new Date(s.lastSuccessAt)
-  return <small className="mf-last" title={date.toLocaleString('zh-CN')}>
-    最近成功 {date.getMonth() + 1}/{date.getDate()} {clock.format(date)} · 思考 {effortName(s.lastSuccessEffort ?? '')}
-  </small>
-}
-
-function History({ group, data, models, events, locked, onRule, onReset }: {
-  group: Group; data: Snapshot; models: Map<string, Model>; events: EventRow[]; locked: boolean
-  onRule: (event: EventRow) => void; onReset: (revision: number) => Promise<void>
-}) {
-  const [period, setPeriod] = useState<typeof periods[number][0]>('stats')
-  const [resetRevision, setResetRevision] = useState<number>()
-  const [resetError, setResetError] = useState('')
-  const stats = data[period][group.id] ?? {}
-  const { routes } = group
-  const [showStats, setShowStats] = useState(false)
-  const [onlyErrors, setOnlyErrors] = useState(true)
-  const [page, setPage] = useState(0)
-  const errors = events.filter(isError)
-  const rows = onlyErrors ? errors : events
-  const pages = Math.ceil((showStats ? routes : rows).length / pageSize)
-  const current = Math.min(page, Math.max(0, pages - 1))
-
-  const start = current * pageSize
-  const total = Object.values(stats).reduce(addStats, { ...zero })
-
-  return <section className="mf-history">
-    <div className="mf-bar">
-      <div className="mf-views" role="group" aria-label="调用数据">
-        <button aria-pressed={!showStats} onClick={() => { setShowStats(false); setResetRevision(undefined); setPage(0) }}>调用记录</button>
-        <button aria-pressed={showStats} onClick={() => { setShowStats(true); setPage(0) }}>调用统计</button>
-      </div>
-      {!showStats && <div className="mf-options-mode" role="group" aria-label="记录筛选">
-        <button aria-pressed={onlyErrors} onClick={() => { setOnlyErrors(true); setPage(0) }}>异常 {errors.length}</button>
-        <button aria-pressed={!onlyErrors} onClick={() => { setOnlyErrors(false); setPage(0) }}>全部 {events.length}</button>
-      </div>}
-      {showStats && <>
-        <div className="mf-options-mode" role="group" aria-label="统计范围">
-          {periods.map(([key, text]) => <button key={key} aria-pressed={period === key}
-            onClick={() => { setPeriod(key); setPage(0) }}>{text}</button>)}
-        </div>
-        <button className="mf-plain" disabled={locked || resetRevision !== undefined || !data.stats[group.id]}
-          onClick={() => { setResetError(''); setResetRevision(data.revision) }}>重置统计</button>
-      </>}
-      {pages > 1 && <div className="mf-pages">
-        <button aria-label="上一页" disabled={!current} onClick={() => setPage(current - 1)}>‹</button>
-        <small>{current + 1} / {pages}</small>
-        <button aria-label="下一页" disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>›</button>
-      </div>}
-    </div>
-    {showStats && <>
-      {resetRevision !== undefined && <div className="mf-bar mf-confirm">
-        <span>清空“{group.name}”所有时段的统计？调用记录和调度状态不变。</span>
-        <button disabled={locked} onClick={() => setResetRevision(undefined)}>取消</button>
-        <button disabled={locked} className="mf-error" onClick={async () => {
-          try { await onReset(resetRevision); setResetRevision(undefined) }
-          catch (err) { setResetError(String(err)) }
-        }}>确认重置</button>
-        {resetError && <span role="alert" className="mf-error">{resetError}</span>}
-      </div>}
-      <small>平均耗时含失败，不含取消。首字按首次有效输出统计，成功全程仅计成功请求。无数据时显示 —。</small>
-      <table className="mf-stats" aria-label="调用统计">
-        <thead><tr><th>厂商 / 模型</th>{metrics.map(name => <th key={name}>{name}</th>)}</tr></thead>
-        <tbody>
-          <tr><th scope="row">本组合计{lastSuccess(total)}</th>{counts(total)}</tr>
-          {routes.slice(start, start + pageSize).map(r => {
-            const key = routeKey(r)
-            return <tr key={key}>
-              <th scope="row" title={label(r)}>{models.get(key)?.providerName || r.provider} · {r.model}{lastSuccess(stats[key])}</th>
-              {counts(stats[key] ?? zero)}
-            </tr>
-          })}
-        </tbody>
-      </table>
-    </>}
-    {!showStats && !rows.length && <p>{onlyErrors ? '暂无异常记录' : '暂无调用记录'}</p>}
-    {!showStats && rows.slice(start, start + pageSize).map(e => {
-      const key = e.at + ':' + routeKey(e) + ':' + e.kind
-      const row = <>
-        <time title={new Date(e.at).toLocaleString('zh-CN')}>{clock.format(e.at)}</time>
-        <span title={label(e) + (e.next ? ' → ' + label(e.next) : '')}>
-          {models.get(routeKey(e))?.providerName || e.provider}
-          <small> · {e.model}</small>
-          {e.next && <> → {models.get(routeKey(e.next))?.providerName || e.next.provider}
-            {e.model !== e.next.model && <small> · {e.next.model}</small>}</>}
-          {e.reasoningEffort !== undefined && <small> · 思考 {effortName(e.reasoningEffort)}</small>}
-          {!!e.count && <small className="mf-count">× {e.count}</small>}
-        </span>
-        <span className={e.next || e.kind === 'limit' ? 'mf-warn' : e.kind === 'error' ? 'mf-error' : ''}>
-          {e.next ? '已切换' : outcomes[e.kind]} {e.code}
-          {e.pause && <small> · {pauseLabels[e.pause]}，已暂停</small>}
-          {e.until && <small title={new Date(e.until).toLocaleString('zh-CN')}> · {clock.format(e.until)} 再试</small>}
-        </span>
-      </>
-      if (!isError(e)) return <div className="mf-event" key={key}>{row}</div>
-      return <details key={key}>
-        <summary className="mf-event">{row}<span className="mf-view"><span>查看详情</span><span>收起详情</span></span></summary>
-        <pre>{e.detail || (e.code || '错误') + ' · 旧记录未保存报错原文'}</pre>
-        <div className="mf-bar mf-detail">
-          {!!e.trace?.length && <strong>最近一次调度 · 切换 {e.trace.length - 1} 次{e.elapsedMs != null && ' · ' + e.elapsedMs + ' ms'}</strong>}
-          {e.rule && <small>命中规则：{e.rule} · {e.providerScope ? '当前厂商' : '当前模型'}</small>}
-          <button disabled={locked} onClick={() => onRule(e)}>添加为规则</button>
-        </div>
-        {e.trace?.map((step, i) => <div key={i} className="mf-step">
-          <small>{i + 1}.</small>
-          <span title={label(step)}>{models.get(routeKey(step))?.providerName || step.provider} · {step.model}
-            {step.reasoningEffort !== undefined && <small> · 思考 {effortName(step.reasoningEffort)}</small>}
-            {step.firstTokenMs !== undefined && <small> · 首字 {step.firstTokenMs} ms</small>}
-          </span>
-          <span className={isError(step) ? 'mf-warn' : ''}>{outcomes[step.kind]} {step.code}</span>
-          <small>{step.durationMs} ms</small>
-        </div>)}
-      </details>
-    })}
-  </section>
 }
 
 export function Panel({ api }: { api: RouterApi }) {
@@ -289,12 +162,15 @@ export function Panel({ api }: { api: RouterApi }) {
   const [settings, setSettings] = useState<{ seed?: EventRow }>()
   const [probe, setProbe] = useState<{ key: string; text?: string; ok?: boolean }>()
   const [catalogVersion, setCatalogVersion] = useState(0)
+  const [tool, setTool] = useState<{ action: 'limit' | 'replace'; key: string } | 'order' | 'probes'>()
+  const [focusRoute, setFocusRoute] = useState<Route>()
   const [deleting, setDeleting] = useState(false)
   const [busy, setBusy] = useState(false)
   const [readError, setReadError] = useState('')
   const [error, setError] = useState('')
   const [toast, setToast] = useState<{ at: number; text: string }>()
-  const drag = useRouteDrag(move)
+  const [pendingOrder, setPendingOrder] = useState<Candidate[]>()
+  const drag = useRouteDrag('candidate', (from, to) => move(from, to, true))
   const request = useRef(0)
   const catalogRequest = useRef(0)
   const [catalogMessage, setCatalogMessage] = useState('')
@@ -350,15 +226,20 @@ export function Panel({ api }: { api: RouterApi }) {
   const groups = data?.groups ?? []
   const group = draft?.group ?? groups.find(g => g.id === id) ?? groups[0] ?? blank
   const saved = groups.find(g => g.id === group.id)
-  const { routes } = group
+  const routes = pendingOrder ?? group.routes
   const models = new Map(data?.models.map(m => [routeKey(m), m]))
   const events = data?.events.filter(e => e.groupId === group.id) ?? []
-  const recent = events.find(e => e.kind === 'success')
-  const paused = routes.filter(r => r.enabled && data?.status[routeKey(r)]?.pause).length
-  const cooling = routes.filter(r => r.enabled && (data?.status[routeKey(r)]?.until ?? 0) > Date.now()).length
+  const recent = saved && latestSuccess(saved.routes, data?.stats[saved.id])
+  const target = typeof tool === 'object' ? routes.findIndex(r => routeKey(r) === tool.key) : -1
+  const health = { 可用: 0, 冷却: 0, 暂停: 0, 异常: 0, 满载: 0, 验证中: 0, 禁用: 0 }
+  const now = Date.now()
+  for (const r of routes) {
+    const key = routeKey(r)
+    health[candidateState(r, data?.status[key], models.has(key), now)]++
+  }
   const conflict = draft && draft.revision !== data?.revision
   const locked = busy || !!draft
-  const testing = probe && !probe.text
+  const testing = !!probe && !probe.text
   const efforts = useEfforts(api, routes.filter(r => models.has(routeKey(r))), catalogVersion)
   const next = saved && data?.preview?.[saved.id]
   const rotating = group.strategy !== 'priority'
@@ -395,29 +276,36 @@ export function Panel({ api }: { api: RouterApi }) {
   }
 
   function select(next: string) {
+    if (next !== group.id) setFocusRoute(undefined)
+    setTool(undefined)
     setId(next)
     setDraft(undefined)
     setDeleting(false)
     setError('')
   }
 
-  async function testRoute({ provider, model }: Route) {
+  async function testRoute({ provider, model, enabled, maxConcurrency }: Candidate) {
+    if (!data) return
     const pending = { key: routeKey({ provider, model }) }
     setProbe(pending)
     try {
-      const result = await api.probe({ provider, model })
+      const result = await api.probe({ provider, model }, {
+        scope: '单项', enabled, maxConcurrency, revision: draft?.revision ?? data.revision,
+      })
       const message = result.ok ? '测试成功' : result.message
-      setProbe({ ...pending, ok: result.ok, text: message + ' · ' + result.durationMs + ' ms' })
+      setProbe({ ...pending, ok: result.ok, text: result.skipped ? message : message + ' · ' + result.durationMs + ' ms' })
     } catch (err) {
       setProbe({ ...pending, ok: false, text: String(err) })
     }
   }
 
-  async function applyUpdate(update: Promise<Snapshot>, message: string) {
+  async function applyUpdate(update: Promise<Snapshot>, message: string, onSaved?: (snapshot: Snapshot) => void) {
     setBusy(true)
     request.current++
     try {
-      setData(await update)
+      const snapshot = await update
+      setData(snapshot)
+      onSaved?.(snapshot)
       setReadError('')
       setError('')
       setToast({ at: Date.now(), text: message })
@@ -449,11 +337,34 @@ export function Panel({ api }: { api: RouterApi }) {
     }
   }
 
-  function move(from: number, to: number) {
-    if (from === to) return
-    const next = routes.slice()
-    next.splice(to, 0, ...next.splice(from, 1))
-    change({ routes: next })
+  async function move(from: number, to: number, drop = false) {
+    if (from === to || busy || !data) return
+    function reordered(items: Candidate[]) {
+      const next = items.slice()
+      next.splice(to, 0, ...next.splice(from, 1))
+      return next
+    }
+    const next = reordered(routes)
+
+    // A new group or an edited candidate list has no matching persisted order yet.
+    if (!drop || !saved || conflict || saved.routes.length !== routes.length ||
+      saved.routes.some((r, i) => routeKey(r) !== routeKey(routes[i]))) return change({ routes: next })
+
+    // Animate the drop immediately. Only reorder saved rows, never submit other draft edits.
+    const order = draft ? reordered(saved.routes) : next
+    setPendingOrder(next)
+    setDeleting(false)
+    setError('')
+    setToast(undefined)
+    try {
+      await applyUpdate(api.save({ ...saved, routes: order }, data.revision), '候选顺序已保存', snapshot => {
+        if (draft) setDraft({ group: { ...group, routes: next }, revision: snapshot.revision })
+      })
+    } catch (err) {
+      setError('候选顺序保存失败：' + String(err))
+    } finally {
+      setPendingOrder(undefined)
+    }
   }
 
   return <div className="dsh-mf">
@@ -494,7 +405,16 @@ export function Panel({ api }: { api: RouterApi }) {
       {!!data?.unavailable.length && <p className="mf-warn">暂时无法读取：{data.unavailable.join('、')}</p>}
       {data && <fieldset disabled={busy}>
         <div className="mf-fields">
-          <GroupName key={group.id} group={group} groups={groups} locked={!!draft && !!group.id}
+          {tool === 'order' && <GroupOrder groups={groups} revision={data.revision} close={() => setTool(undefined)}
+            save={async (ids, revision) => {
+              await applyUpdate(api.reorder(ids, revision), '组顺序已保存')
+              setId(group.id)
+            }} />}
+          {tool === 'probes' && <TestAll api={api} models={models} routes={routes}
+            status={data.status} revision={draft?.revision ?? data.revision} close={() => setTool(undefined)} />}
+          {typeof tool === 'object' && tool.action === 'limit' && target >= 0 &&
+            <Limit route={routes[target]} close={() => setTool(undefined)} update={maxConcurrency => updateRoute(target, { maxConcurrency })} />}
+          <GroupName key={group.id} group={group} order={saved && !locked ? () => setTool('order') : undefined} groups={groups} locked={!!draft && !!group.id}
             rename={name => change({ name })} select={select} />
           <div className="mf-options-mode" role="group" aria-label="调度策略">
             <button title="从上到下，冷却结束自动回切" aria-pressed={!rotating}
@@ -520,17 +440,23 @@ export function Panel({ api }: { api: RouterApi }) {
 
         <div className="mf-bar mf-heading">
           <h2>候选模型 <small>{routes.length}</small></h2>
-          {(next || recent || cooling > 0 || paused > 0) && <div className="mf-summary">
-            {next && <small className="mf-active" title={'按已保存的策略预估，实际以调用时为准：' + label(next)}>
-              预计下次：{models.get(routeKey(next))?.providerName || next.provider}
-            </small>}
-            {!!paused && <small className="mf-warn">{paused} 个已暂停</small>}
-            {!!cooling && <small className="mf-warn">{cooling} 个冷却中</small>}
-            {recent && <small>最近成功：{models.get(routeKey(recent))?.providerName || recent.provider}</small>}
+          {!!routes.length && <div className="mf-summary" role="group" aria-label="调度组健康概览">
+            {Object.entries(health).map(([key, count]) => (count > 0 || key === '可用') &&
+              <small key={key} className={key === '可用' ? 'mf-active' : key === '禁用' ? '' : 'mf-warn'}>{key} {count}</small>)}
+            {next && <small title={'按已保存的策略预估：' + label(next)}>预计下次：{models.get(routeKey(next))?.providerName || next.provider}</small>}
+            {recent && <small title={label(recent.route) + ' · ' + new Date(recent.at).toLocaleString('zh-CN')}>
+              最近成功：{models.get(routeKey(recent.route))?.providerName || recent.route.provider}</small>}
           </div>}
+          {!!routes.length && <button className="mf-plain mf-batch" disabled={testing || !!conflict}
+            onClick={() => setTool('probes')}>批量测试</button>}
           <BatchRelease data={data} locked={locked}
             onRelease={items => applyUpdate(api.batchRelease(items), '已恢复 ' + items.length + ' 个模型')} />
-          <Picker key={group.id} models={data.models} routes={routes} refresh={refreshCatalog} loading={catalogMessage}
+          <Picker key={group.id + (typeof tool === 'object' && tool.action === 'replace' ? tool.key : '')}
+            replace={typeof tool === 'object' && tool.action === 'replace' ? routes[target] : undefined}
+            close={() => setTool(undefined)} swap={({ provider, model }) => {
+              updateRoute(target, { provider, model, reasoningEffort: undefined })
+              setTool(undefined)
+            }} models={data.models} routes={routes} refresh={refreshCatalog} loading={catalogMessage}
             add={items => change({ routes: [...routes, ...items] })} />
         </div>
         {!routes.length && <p>请添加至少一个模型。仅选择可以接收当前会话内容的平台。</p>}
@@ -545,7 +471,7 @@ export function Panel({ api }: { api: RouterApi }) {
                   change={reasoningEffort => updateRoute(i, { reasoningEffort })} />
               </div>
               <div className="mf-status">
-                <State status={data.status[key]} enabled={r.enabled} next={!!next && routeKey(next) === key}
+                <State cap={r.maxConcurrency} status={data.status[key]} enabled={r.enabled} next={!!next && routeKey(next) === key}
                   missing={models.has(key) ? undefined : data.unavailable.includes(r.provider) ? '目录不可用' : '目录无此模型'}
                   release={expected => run({ route: { provider: r.provider, model: r.model }, expected })} />
               </div>
@@ -555,14 +481,16 @@ export function Panel({ api }: { api: RouterApi }) {
                     aria-invalid={invalidWeight(r.weight)} value={Number.isNaN(r.weight) ? '' : r.weight ?? 1}
                     onChange={e => updateRoute(i, { weight: e.currentTarget.valueAsNumber })} />
                 </label>}
-                <button className="mf-probe" aria-label={'测试 ' + label(r)} disabled={testing || !models.has(key)}
-                  title="发送一次最小测试请求，消耗少量配额。不携带会话，不改变调度状态和统计。"
-                  onClick={() => testRoute(r)}>测试</button>
                 <input type="checkbox" role="switch" aria-label={'启用 ' + label(r)} checked={r.enabled}
                   onChange={() => updateRoute(i, { enabled: !r.enabled })} />
                 <button disabled={!i} title="上移" aria-label={'上移 ' + label(r)} onClick={() => move(i, i - 1)}>↑</button>
                 <button disabled={i === routes.length - 1} title="下移" aria-label={'下移 ' + label(r)} onClick={() => move(i, i + 1)}>↓</button>
-                <button title="移除" aria-label={'移除 ' + label(r)} onClick={() => change({ routes: routes.filter((_, j) => i !== j) })}>×</button>
+                <More route={r} testing={testing} missing={!models.has(key)} saved={!!saved}
+                  probe={() => testRoute(r)}
+                  replace={() => { void refreshCatalog(); setTool({ action: 'replace', key }) }}
+                  limit={() => setTool({ action: 'limit', key })}
+                  history={() => setFocusRoute({ provider: r.provider, model: r.model })}
+                  remove={() => change({ routes: routes.filter((_, j) => i !== j) })} />
               </div>
               {probe?.key === key && <div className="mf-probe-result" role="status">
                 {probe.text ? <>
@@ -578,8 +506,9 @@ export function Panel({ api }: { api: RouterApi }) {
         {error && <p role="alert" className="mf-error">{error}</p>}
       </fieldset>}
 
-      {data && saved && <History key={group.id} events={events} models={models} data={data} group={saved}
+      {data && saved && <History focusRoute={focusRoute} key={group.id} events={events} models={models} data={data} group={saved}
         locked={locked} onRule={seed => setSettings({ seed })}
+        onDelete={(ids, revision) => applyUpdate(api.deleteEvents(saved.id, ids, revision), '已删除 ' + ids.length + ' 条记录')}
         onReset={revision => applyUpdate(api.resetStats(saved.id, revision), '本组统计已重置')} />}
     </main>
   </div>

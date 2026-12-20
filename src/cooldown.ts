@@ -78,7 +78,7 @@ export function simulateRule(rules: Rule[], provider: string, message: string, n
 
 // Keep the failure category separate from how long the candidate should be skipped.
 export function failurePlan(failure: unknown, now: number, fallbackSeconds: number, rule?: Rule): {
-  kind: 'error' | 'limit'; policy?: number | PauseReason
+  kind: 'error' | 'limit'; policy?: number | PauseReason; providerReset?: true; skipOnce?: true
 } {
   let limited = false
   let shortWindow = false
@@ -108,13 +108,14 @@ export function failurePlan(failure: unknown, now: number, fallbackSeconds: numb
     for (const key of ['failure', 'error', 'message', 'body', 'detail', 'error_description', 'cause']) inspect(data[key], depth + 1)
   }
   const root = fields(failure)
-  if (root.code === 'ABORTED') return { kind: 'error' }
+  if (root.code === 'ABORTED' && rule?.action !== 'skip') return { kind: 'error' }
   inspect(failure, 0)
   if (root.code === 'AUTH' || root.status === 401 || root.status === 403) limited = false
   const kind = pause === 'missing' || (!limited && !pause) ? 'error' : 'limit'
+  if (rule?.action === 'skip') return { kind, skipOnce: true }
   // Per-minute quota limits can also be classified by adapters as QUOTA.
   if (pause === 'quota' && shortWindow) pause = undefined
-  if (until > now && (kind === 'limit' || rule)) return { kind, policy: until }
+  if (until > now && (kind === 'limit' || rule)) return { kind, policy: until, providerReset: true }
   if (rule?.action === 'pause') return { kind, policy: pause ?? 'custom' }
   if (rule?.action === 'cooldown') return { kind, policy: now + rule.seconds! * 1000 }
   if (rule?.action === 'tomorrow') {

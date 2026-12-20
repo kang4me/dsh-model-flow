@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendEvent, errorDetail } from '../src/history.js'
 import type { EventRow } from '../src/shared.js'
 
-const base = {groupId: 'g', provider: 'A', model: 'Flash', at: 100}
+const base = {id: 'fixture', groupId: 'g', provider: 'A', model: 'Flash', at: 100}
 
 test('extracts only the gateway error, hiding request data and credentials', () => {
   const message = '模型已在网关中关闭: Trae-deepseek-v4.1-flash。完整列表见 GET /v1/models'

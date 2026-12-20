@@ -2,3 +2,12 @@ node_modules/
 dist/
 *.tgz
 *.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# Local plugin state and exported configuration
+/dsh-model-flow.json
+/dsh-model-router.json
+/modelflow.json

@@ -45,9 +45,18 @@ export function apply(ctx: Host) {
           const input = await request.json()
           if (input?.action === 'read') return Response.json(await router.snapshot(input.refresh === true))
           if (input?.action === 'efforts') return Response.json(await router.efforts(input.routes))
-          if (input?.action === 'probe') return Response.json(await router.probe(input.route))
+          if (input?.action === 'probe') return Response.json(await router.probe(input.route, input.guard))
+          if (input?.action === 'reorder') {
+            store.reorder(input.revision, input.ids)
+            ctx.emit('llm/models-updated', providerId)
+            return Response.json(await router.snapshot())
+          }
           if (input?.action === 'settings') {
             store.saveSettings(input.revision, input.settings, input.cooldown)
+            return Response.json(await router.snapshot())
+          }
+          if (input?.action === 'deleteEvents') {
+            store.deleteEvents(input.revision, input.groupId, input.ids)
             return Response.json(await router.snapshot())
           }
           if (input?.action === 'resetStats') {

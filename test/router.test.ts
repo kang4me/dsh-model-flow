@@ -7,12 +7,18 @@ import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { LlmAdapter, type StreamChunk, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { Router } from '../src/router.js'
 import { Store, InputError } from '../src/store.js'
-import { type Group, providerId, routeKey } from '../src/shared.js'
+import { candidateState, type Group, latestSuccess, providerId, routeKey } from '../src/shared.js'
 
 const model = 'deepseek-v4.1-flash-1214'
 const routes = ['A', 'B', 'C'].map(provider => ({ provider, model, enabled: true }))
 const group: Group = { id: '', name: 'Flash', strategy: 'priority', routes, fallbackSeconds: 60 }
 const stop: StreamChunk = { type: 'finish', reason: { kind: 'stop' } }
+const success: StreamChunk[] = [{ type: 'text-delta', index: 0, text: 'OK' }, stop]
+async function expectSuccess(stream: AsyncIterable<StreamChunk>) {
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk)
+  assert.deepEqual(chunks, success)
+}
 const limited: StreamChunk = { type: 'finish', reason: { kind: 'error', failure: {
   code: 'RATE_LIMIT', status: 429, message: '429: {"code":"loomy_quota","reset_at":1797474644229}',
 } } }
@@ -21,13 +27,13 @@ const reset = 1797474644229
 async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mr-test-'))
   const path = join(dir, 'state.json')
-  const store = new Store(path)
+  const time = { now: reset - 12345 }
+  const store = new Store(path, () => time.now)
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   t.after(async () => { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
   const calls: string[] = []
   const hidden = new Set<string>()
-  const time = { now: reset - 12345 }
   const handlers = new Map<string, () => Promise<StreamChunk[]> | StreamChunk[]>()
   class Upstream extends LlmAdapter {
     async listModels(provider: string) {
@@ -38,7 +44,7 @@ async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
     async *stream(options: GenerateOptions) {
       calls.push(options.provider)
       assert.equal(options.model, model)
-      yield* await (handlers.get(options.provider)?.() ?? [stop])
+      yield* await (handlers.get(options.provider)?.() ?? success)
     }
   }
   ctx.llm.registerAdapter(['A', 'B', 'C', 'broken'], new Upstream())
@@ -77,7 +83,7 @@ test('real Harness registry: catalog isolation, per-platform 429, precise failba
   assert.equal((await ctx.llm.listModels(providerId))[0].id, saved.id)
   assert.equal(ctx.llm.providerRetryPolicy(providerId).mode, 'normal')
   handlers.set('A', () => [{ type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }, limited])
-  assert.deepEqual(await run(), [stop])
+  assert.deepEqual(await run(), success)
   const restored = new Store(path)
   assert.equal(restored.state.deadlines[routeKey(routes[0])], reset)
   assert.equal(restored.state.events[1].next?.provider, 'B')
@@ -123,7 +129,7 @@ test('one concurrent caller probes A on expiry, the other continues on B', async
   time.now = reset
   let release!: () => void
   const ready = new Promise<void>(resolve => handlers.set('A', () => new Promise(done => {
-    release = () => done([stop])
+    release = () => done(success)
     resolve()
   })))
   const probe = run()
@@ -151,7 +157,7 @@ for (const policy of ['priority', 'round-robin', 'weighted-round-robin'] as cons
       store.edit(1, { ...saved, routes: routes.map((r, i) => ({ ...r, weight: [5, 3, 2][i] })) }, models)
     handlers.set('A', () => [{ type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }, missing])
     handlers.set('B', () => [busy])
-    assert.deepEqual(await run(), [stop])
+    assert.deepEqual(await run(), success)
     assert.deepEqual(calls, ['A', 'B', 'C'])
     const { events } = store.state
     assert.equal(events[2].kind, 'error')
@@ -186,7 +192,7 @@ test('account restrictions and exhausted credit stay paused across groups, refre
   handlers.set('B', () => [{ type: 'finish', reason: { kind: 'error', failure: {
     code: 'QUOTA', message: '429: {"error":{"code":"insufficient_quota"}}',
   } } }])
-  assert.deepEqual(await run(), [stop])
+  assert.deepEqual(await run(), success)
   const [a, b] = routes.map(routeKey)
   const snapshot = await router.snapshot(true)
   const { pauses, deadlines } = store.state
@@ -202,10 +208,10 @@ test('account restrictions and exhausted credit stay paused across groups, refre
   options.model = store.state.groups[1].id
   const disk = new Store(path)
   const restored = new Router(ctx.llm, disk, () => time.now)
-  for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+  await expectSuccess(restored.stream(options))
   assert.equal(calls.join(''), 'ABCC')
   disk.release(routes[0], pauses[a].id)
-  for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+  await expectSuccess(restored.stream(options))
   assert.equal(calls.join(''), 'ABCCAC')
   assert.throws(() => disk.release(routes[0], pauses[a].id), InputError)
   assert.notEqual(disk.state.pauses[a].id, pauses[a].id)
@@ -218,7 +224,7 @@ test('smooth weighted slots split concurrent calls 5:3:2 and continue across res
   await Promise.all([run(), run(), run(), run(), run()])
   const restored = new Router(ctx.llm, new Store(path), () => time.now)
   for (let i = 0; i < 5; i++) {
-    for await (const chunk of restored.stream(options)) assert.deepEqual(chunk, stop)
+    await expectSuccess(restored.stream(options))
   }
   assert.equal(calls.join(''), 'ABCAABACBA')
 })
@@ -282,12 +288,12 @@ test('per-attempt counters survive history merging and exclude cancelled time', 
   const { run, path, store, models, handlers, router, saved, time } = await setup(t)
   handlers.set('A', () => { time.now += 10; return [limited] })
   handlers.set('B', () => { time.now += 20; return [missing] })
-  handlers.set('C', () => { time.now += 30; return [stop] })
+  handlers.set('C', () => { time.now += 30; return success })
   await run()
   await run()
   assert.equal(store.state.events[0].count, 2)
   const controller = new AbortController()
-  handlers.set('C', () => { time.now += 40; controller.abort(); return [stop] })
+  handlers.set('C', () => { time.now += 40; controller.abort(); return success })
   await run(controller.signal)
   const [a, b, c] = routes.map(routeKey)
   const stats = (await router.snapshot()).stats[saved.id]
@@ -295,7 +301,7 @@ test('per-attempt counters survive history merging and exclude cancelled time', 
     [a]: { calls: 1, success: 0, limited: 1, errors: 0, aborted: 0, durationMs: 10 },
     [b]: { calls: 1, success: 0, limited: 0, errors: 1, aborted: 0, durationMs: 20 },
     [c]: { calls: 3, success: 2, limited: 0, errors: 0, aborted: 1, durationMs: 60,
-      successMs: 60, timedSuccesses: 2, lastSuccessAt: time.now - 40, lastSuccessEffort: '' },
+      firstTokenCount: 2, firstTokenMs: 60, successMs: 60, timedSuccesses: 2, lastSuccessAt: time.now - 40, lastSuccessEffort: '' },
   })
   assert.deepEqual(new Store(path).state.stats[saved.id], stats)
   store.edit(1, { ...saved, routes: [routes[2]] }, models)
@@ -306,15 +312,13 @@ test('per-attempt counters survive history merging and exclude cancelled time', 
 
 test('timings distinguish first meaningful output from total time across all periods', async t => {
   const { handlers, options, saved, router, time } = await setup(t)
-  handlers.set('A', () => [
-    { type: 'block-start', index: 0, blockType: 'text' },
-    { type: 'text-delta', index: 0, text: 'ok' },
-    stop,
-  ])
+  handlers.set('A', () => {
+    time.now += 15
+    return [{ type: 'block-start', index: 0, blockType: 'text' }, ...success]
+  })
   const signal = new AbortController().signal
   for await (const chunk of router.stream({ ...options, sessionId: 'timing' as GenerateOptions['sessionId'],
     signal, toolHistory: { tools: [], updates: [] } })) {
-    if (chunk.type === 'block-start') time.now += 15
     if (chunk.type === 'text-delta') time.now += 80
   }
   const snapshot = await router.snapshot()
@@ -334,7 +338,7 @@ test('auxiliary calls do not leak partial blocks before switching', async t => {
   const start: StreamChunk = { type: 'block-start', index: 0, blockType: 'tool-call' }
   handlers.set('A', () => [start, limited])
   handlers.set('B', () => [start]) // missing finish
-  assert.deepEqual(await run(), [stop])
+  assert.deepEqual(await run(), success)
   assert.deepEqual(calls, ['A', 'B', 'C'])
 })
 
@@ -343,7 +347,7 @@ test('auth errors fail over but caller cancellation stops the chain immediately'
   const denied: StreamChunk = { type: 'finish', reason: { kind: 'error',
     failure: { code: 'AUTH', status: 401, message: 'not available' } } }
   handlers.set('A', () => [denied])
-  assert.deepEqual(await run(), [stop])
+  assert.deepEqual(await run(), success)
   const controller = new AbortController()
   handlers.set('B', () => { controller.abort(); return [limited] })
   const [chunk] = await run(controller.signal)
@@ -375,8 +379,8 @@ test('agent stream switches at a new attempt, even if previous cooldown expires 
     toolHistory: { tools: [], updates: [] } }
   const first: StreamChunk = { type: 'block-start', index: 0, blockType: 'text' }
   handlers.set('A', () => [first, { type: 'text-delta', index: 0, text: 'incomplete' }, missing])
-  handlers.set('B', () => [first, limited])
-  handlers.set('C', () => [first, missing])
+  handlers.set('B', () => [first, success[0], limited])
+  handlers.set('C', () => [first, success[0], missing])
   for (const expected of ['ROUTER_FAILOVER', 'ROUTER_FAILOVER', 'INVALID_REQUEST']) {
     const chunks = []
     const prepared = await ctx.llm.prepareCall({ provider: providerId, model: input.model }, signal)
@@ -400,7 +404,7 @@ test('unexpected middleware throw and remote abort are not caller cancellation',
   })
   handlers.set('B', () => [{ type: 'finish', reason: { kind: 'aborted',
     failure: { code: 'ABORTED', message: 'upstream closed stream' } } }])
-  assert.deepEqual(await run(new AbortController().signal), [stop])
+  assert.deepEqual(await run(new AbortController().signal), success)
   assert.deepEqual(calls, ['B', 'C'])
   assert.equal(store.state.events[2].next?.provider, 'B')
 })
@@ -487,7 +491,7 @@ test('adaptive cooldown persists across restart, resets on success and can be di
   time.now += 60_000
   const disk = new Store(path)
   const router = new Router(ctx.llm, disk, () => time.now)
-  const again = async () => { for await (const chunk of router.stream(options)) assert.deepEqual(chunk, stop) }
+  const again = async () => { await expectSuccess(router.stream(options)) }
   await again()
   assert.equal(disk.state.deadlines[key], time.now + 300_000)
   time.now += 300_000
@@ -511,7 +515,7 @@ test('scoped rules change live scheduling, survive restarts and preserve failure
   ] })
   handlers.set('A', () => { time.now += 11; return [busy] })
   handlers.set('B', () => { time.now += 12; return [busy] })
-  handlers.set('C', () => { time.now += 13; return [stop] })
+  handlers.set('C', () => { time.now += 13; return success })
   await run()
   const [a, b] = routes.map(routeKey)
   const status = (await router.snapshot()).status
@@ -536,7 +540,7 @@ test('usage snapshots count once including cache; daily windows expire independe
   handlers.set('A', () => [
     { type: 'usage', usage: { inputTokens: 2, outputTokens: 0 } },
     { type: 'usage', usage: { inputTokens: 5, cacheReadTokens: 7, cacheWriteTokens: 2, outputTokens: 8, reasoningTokens: 4 } },
-    stop,
+    ...success,
   ])
   time.now = new Date(2026, 11, 20, 12).getTime()
   await run()
@@ -588,6 +592,65 @@ test('configuration imports append atomically, reject stale or invalid data, ign
   assert.ok(!JSON.stringify(state).includes('not-imported'))
 })
 
+test('batch tests exclude unavailable states and distinguish opt-in scopes', () => {
+  const r = routes[0]
+  assert.equal(candidateState(r, undefined, true, reset), '可用')
+  assert.equal(candidateState(r, undefined, false, reset), '异常')
+  assert.equal(candidateState({ ...r, enabled: false }, { active: 0, until: reset + 1 }, true, reset), '禁用')
+  assert.equal(candidateState(r, { active: 0, pause: { id: '1', reason: 'quota' } }, true, reset), '暂停')
+  assert.equal(candidateState(r, { active: 0, until: reset + 1 }, true, reset), '冷却')
+  assert.equal(candidateState(r, { active: 0, until: reset }, true, reset), '可用')
+  assert.equal(candidateState(r, { active: 1, until: reset }, true, reset), '验证中')
+  assert.equal(candidateState({ ...r, maxConcurrency: 1 }, { active: 1 }, true, reset), '满载')
+})
+
+test('queued batch probes skip changed states and only send for the confirmed scope', async t => {
+  const { store, router, handlers, run, calls, time, hidden } = await setup(t)
+  const guard = { enabled: true, revision: 1, scope: '可用' } as const
+  handlers.set('A', () => [limited])
+  handlers.set('B', () => [missing])
+  await run()
+  handlers.clear()
+  const before = structuredClone(store.state)
+  for (const r of routes.slice(0, 2)) assert.equal((await router.probe(r, guard)).skipped, true)
+  assert.equal((await router.probe(routes[2], { ...guard, enabled: false })).skipped, true)
+  assert.equal((await router.probe(routes[2], { ...guard, revision: 0 })).skipped, true)
+  assert.deepEqual(calls, ['A', 'B', 'C'])
+  assert.ok((await router.probe(routes[2], guard)).ok)
+  assert.ok((await router.probe(routes[2], { ...guard, enabled: false, scope: '禁用' })).ok)
+  assert.ok((await router.probe(routes[1], { ...guard, scope: '暂停' })).ok)
+  assert.ok((await router.probe(routes[0], { ...guard, scope: '冷却' })).ok)
+  time.now = reset
+  assert.equal((await router.probe(routes[0], { ...guard, scope: '冷却' })).skipped, true)
+  hidden.add('C')
+  await router.snapshot(true)
+  assert.equal((await router.probe(routes[2], guard)).skipped, true)
+  assert.deepEqual(calls, ['A', 'B', 'C', 'C', 'C', 'B', 'A'])
+  assert.deepEqual(store.state, before)
+})
+
+test('latest success is per group and survives deleting calls but not resetting stats', async t => {
+  const { store, router, run, saved, models, options, time } = await setup(t, 'round-robin')
+  store.edit(1, { ...group, name: 'Other' }, models)
+  const other = store.state.groups[1]
+  const recent = (g: Group) => latestSuccess(g.routes, store.state.stats[g.id])
+  assert.equal(recent(saved), undefined)
+  await run()
+  time.now++
+  await run()
+  const at = time.now
+  time.now++
+  await expectSuccess(router.stream({ ...options, model: other.id }))
+  assert.equal(recent(other)?.route.provider, 'A')
+  assert.equal(recent(saved)?.route.provider, 'B')
+  store.deleteEvents(2, saved.id, store.state.events.filter(e => e.groupId === saved.id).map(e => e.id))
+  assert.equal(recent(saved)?.at, at)
+  assert.equal(recent(saved)?.route.provider, 'B')
+  store.resetStats(2, saved.id)
+  assert.equal(recent(saved), undefined)
+  assert.equal(recent(other)?.at, time.now)
+})
+
 test('manual probes use only the exact catalog route and do not alter cooldown or statistics', async t => {
   const { store, router, handlers, run, calls } = await setup(t)
   handlers.set('A', () => [missing])
@@ -599,6 +662,60 @@ test('manual probes use only the exact catalog route and do not alter cooldown o
   assert.equal((await router.probe(routes[0])).ok, true)
   assert.deepEqual(calls, ['A','B','A'])
   assert.deepEqual(store.state, before)
+})
+
+test('a group may repeat its fifth cooldown, without overriding explicit pause rules', async t => {
+  const { store, saved, time, handlers, run, path, models } = await setup(t)
+  const key = routeKey(routes[0])
+  const cooldown = { id: saved.id, fallbackSeconds: 1, cooldownSteps: [1, 2, 3, 4, 5], repeatLastCooldown: true }
+  assert.throws(() => store.saveSettings(1, store.state.settings, { ...cooldown, repeatLastCooldown: 'yes' as unknown as boolean }), InputError)
+  store.saveSettings(1, store.state.settings, cooldown)
+  store.edit(2, { ...group, name: 'Other' }, models)
+  const [one, two] = new Store(path).state.groups
+  assert.equal(one.repeatLastCooldown, true)
+  assert.equal(two.repeatLastCooldown, undefined)
+  handlers.set('A', () => [busy])
+  for (const seconds of [1, 2, 3, 4, 5, 5, 5]) {
+    await run()
+    time.now += seconds * 1000
+    assert.equal(store.state.deadlines[key], time.now)
+    assert.equal(store.state.pauses[key], undefined)
+  }
+  assert.equal(store.state.failures[key], 7)
+  handlers.set('A', () => [missing])
+  await run()
+  assert.equal(store.state.pauses[key].reason, 'missing')
+  store.release(routes[0], store.state.pauses[key].id)
+  handlers.set('A', () => [busy])
+  await run()
+  assert.equal(store.state.deadlines[key], time.now + 1000)
+  store.saveSettings(3, store.state.settings, { ...cooldown, repeatLastCooldown: false })
+  assert.ok(!new Store(path).state.groups[0].repeatLastCooldown)
+})
+
+test('skip only this call does not advance or clear previous ladder steps, even at exhaustion', async t => {
+  const { store, saved, time, handlers, calls, run, path } = await setup(t)
+  const key = routeKey(routes[0])
+  handlers.set('A', () => [busy])
+  for (let i = 0; i < 5; i++) {
+    await run()
+    time.now = store.state.deadlines[key]
+  }
+  store.saveSettings(1, { ...store.state.settings, rules: [{ provider: 'A', keyword: 'model_not_found', action: 'skip' }] })
+  handlers.set('A', () => [missing])
+  for (let i = 0; i < 2; i++) {
+    await run()
+    assert.deepEqual(calls.slice(-2), ['A', 'B'])
+    assert.equal(store.state.deadlines[key], time.now)
+    assert.equal(store.state.pauses[key], undefined)
+    assert.equal(store.state.failures[key], 5)
+  }
+  assert.equal(store.state.stats[saved.id][key].calls, 7)
+  assert.equal(new Store(path).state.events.find(e => e.provider === 'A')?.skipOnce, true)
+  handlers.clear()
+  await run()
+  assert.equal(calls.at(-1), 'A')
+  assert.equal(store.state.failures[key], undefined)
 })
 
 test('default cooldown ladder waits 1/5/10/30/60 minutes, pauses after six and restarts on manual recovery', async t => {
@@ -652,9 +769,367 @@ test('first output timeout falls through to a healthy candidate and keeps the ca
   store.saveSettings(1, { ...store.state.settings, firstTokenSeconds: 1 })
   const controller = new AbortController()
   handlers.set('A', () => new Promise(() => {}))
-  assert.deepEqual(await run(controller.signal), [stop])
+  assert.deepEqual(await run(controller.signal), success)
   assert.deepEqual(calls, ['A','B'])
   assert.equal(controller.signal.aborted, false)
   assert.equal(store.state.events[1].code, 'FIRST_TOKEN_TIMEOUT')
   assert.deepEqual(store.state.events[1].trace?.map(s => s.kind), ['error','success'])
+})
+
+test('empty successful responses fail over; reasoning and tool output are not empty', async t => {
+  const { run, store, router, handlers, calls } = await setup(t)
+  handlers.set('A', () => [
+    { type: 'usage', usage: { inputTokens: 7, outputTokens: 0 } },
+    { type: 'text-delta', index: 0, text: '   ' }, stop,
+  ])
+  handlers.set('B', () => [{ type: 'block-start', blockType: 'text', index: 0 }, stop])
+  const reasoning: StreamChunk = { type: 'reasoning-delta', index: 0, text: 'reason' }
+  handlers.set('C', () => [reasoning, stop])
+  assert.deepEqual(await run(), [reasoning, stop])
+  assert.deepEqual(calls, ['A', 'B', 'C'])
+  assert.deepEqual(store.state.events.slice(1).map(e => e.code), ['EMPTY_RESPONSE', 'EMPTY_RESPONSE'])
+  assert.equal((await router.probe(routes[0])).ok, false)
+  const tool: StreamChunk = { type: 'tool-call-delta', index: 0, name: 'demo', id: 'call' as never, argumentsDelta: '{}' }
+  handlers.set('C', () => [tool, { type: 'finish', reason: { kind: 'tool-calls' } }])
+  assert.deepEqual((await run())[0], tool)
+})
+
+function barrier() {
+  let open!: () => void
+  const wait = new Promise<void>(resolve => { open = resolve })
+  return { wait, open }
+}
+
+for (const scope of [undefined, '单项', '可用'] as const) {
+  test((scope ?? 'legacy') + ' probes share capacity with live calls and release it after errors', async t => {
+    const { store, models, saved, router, run, calls, handlers } = await setup(t)
+    const a = { ...routes[0], maxConcurrency: 1 }
+    store.edit(1, { ...saved, routes: [a, routes[1]] }, models)
+    const guard = scope && { scope, enabled: true, maxConcurrency: 1, revision: 2 }
+    const started = barrier(), release = barrier()
+    handlers.set('A', async () => {
+      if (calls.length === 1) { started.open(); await release.wait }
+      return [busy]
+    })
+    const probe = router.probe(a, guard)
+    await started.wait
+    try {
+      const s = await router.snapshot()
+      assert.equal(s.status[routeKey(a)].active, 1)
+      assert.equal(s.preview[saved.id].provider, 'B')
+      assert.ok((await router.probe(a, guard)).skipped)
+      assert.deepEqual(await run(), success)
+      assert.deepEqual(calls, ['A', 'B'])
+    } finally {
+      release.open()
+      await probe
+    }
+    assert.equal((await router.snapshot()).status[routeKey(a)].active, 0)
+    assert.equal(store.state.stats[saved.id][routeKey(a)], undefined)
+    assert.equal(store.state.deadlines[routeKey(a)], undefined)
+    assert.equal(store.state.events.length, 1)
+    handlers.clear()
+    assert.ok((await router.probe(a, guard)).ok)
+    assert.equal((await router.snapshot()).status[routeKey(a)].active, 0)
+  })
+}
+
+test('a live call also blocks single probes on a full candidate', async t => {
+  const { store, models, saved, router, run, handlers, calls } = await setup(t)
+  store.edit(1, { ...saved, routes: [{ ...routes[0], maxConcurrency: 1 }] }, models)
+  const ready = barrier(), gate = barrier()
+  handlers.set('A', async () => {
+    if (calls.length === 1) { ready.open(); await gate.wait }
+    return success
+  })
+  const running = run()
+  await ready.wait
+  try {
+    assert.ok((await router.probe(routes[0])).skipped)
+    assert.deepEqual(calls, ['A'])
+  } finally { gate.open(); await running }
+})
+
+test('disabled routes in another group cannot probe during recovery verification', async t => {
+  const { store, models, router, handlers, time, run, calls } = await setup(t)
+  const disabled = { ...routes[0], enabled: false }
+  store.edit(1, { ...group, name: 'Other', routes: [disabled, routes[1]] }, models)
+  handlers.set('A', () => [limited])
+  await run()
+  time.now = reset
+  const ready = barrier(), gate = barrier()
+  handlers.set('A', async () => {
+    if (calls.length === 3) { ready.open(); await gate.wait }
+    return success
+  })
+  const running = run()
+  await ready.wait
+  const guard = { enabled: false, revision: 2, scope: '禁用' as const }
+  try {
+    const status = (await router.snapshot()).status[routeKey(disabled)]
+    assert.equal(candidateState(disabled, status, true, time.now), '验证中')
+    assert.ok((await router.probe(disabled, guard)).skipped)
+    assert.ok((await router.probe(disabled)).skipped)
+    assert.deepEqual(calls, ['A', 'B', 'A'])
+  } finally { gate.open(); await running }
+  assert.ok((await router.probe(disabled, guard)).ok)
+})
+
+test('only the last reference drops local cooldown, even across removal and re-add', async t => {
+  const { store, saved, models, run, handlers, router } = await setup(t)
+  const key = routeKey(routes[0])
+  store.edit(1, { ...group, name: 'Other', routes: [{ ...routes[0], enabled: false }, routes[2]] }, models)
+  handlers.set('A', () => [busy])
+  await run()
+  store.edit(2, saved.id, models)
+  assert.ok(store.state.deadlines[key])
+  store.edit(3, { ...store.state.groups[0], routes: [routes[2]] }, models)
+  assert.equal(store.state.deadlines[key], undefined)
+  assert.equal(store.state.failures[key], undefined)
+  store.edit(4, group, models)
+  assert.equal((await router.snapshot()).preview[store.state.groups[1].id].provider, 'A')
+})
+
+test('only an actual provider reset survives deletion, history clearing and re-import before expiry', async t => {
+  const { store, saved, models, run, handlers, time, path } = await setup(t)
+  const key = routeKey(routes[0])
+  const ready = barrier(), gate = barrier()
+  let attempt = 0
+  handlers.set('A', async () => {
+    if (++attempt === 1) { ready.open(); await gate.wait; return [limited] }
+    return [busy]
+  })
+  const first = run()
+  await ready.wait
+  await run()
+  gate.open()
+  await first
+  assert.equal(store.state.deadlines[key], time.now + 60000)
+  store.deleteEvents(1, saved.id, store.state.events.map(e => e.id))
+  store.edit(1, saved.id, models)
+  const disk = new Store(path, () => time.now)
+  disk.importConfig(2, { version: 1, settings: disk.state.settings, groups: [group] }, models)
+  assert.equal(disk.state.deadlines[key], reset)
+  disk.edit(3, disk.state.groups[0].id, models)
+  time.now = reset
+  disk.edit(4, group, models)
+  assert.equal(disk.state.deadlines[key], undefined)
+})
+
+test('legacy cooldown migration keeps matching limits but not ordinary errors or released limits', async t => {
+  const { store, models, handlers, run, path, saved, time } = await setup(t)
+  handlers.set('A', () => [limited])
+  handlers.set('B', () => [busy])
+  await run()
+  const { providerDeadlines: _, ...legacy } = store.state
+  writeFileSync(path, JSON.stringify(legacy))
+  const restored = new Store(path, () => time.now)
+  restored.edit(1, saved.id, models)
+  assert.deepEqual(restored.state.deadlines, { [routeKey(routes[0])]: reset })
+  restored.edit(2, group, models)
+  restored.release(routes[0], reset)
+  const again = new Store(path, () => time.now)
+  assert.deepEqual(again.state.providerDeadlines, {})
+  assert.deepEqual(again.state.deadlines, {})
+})
+
+test('a late local failure cannot recreate dropped state after deleting a group', async t => {
+  const { store, saved, models, run, handlers } = await setup(t)
+  const ready = barrier(), gate = barrier()
+  handlers.set('A', async () => { ready.open(); await gate.wait; return [busy] })
+  const running = run()
+  await ready.wait
+  store.edit(1, saved.id, models)
+  gate.open()
+  await running
+  assert.deepEqual(store.state.failures, {})
+  assert.deepEqual(store.state.deadlines, {})
+})
+
+test('six concurrent outages produce six records but advance only one cooldown step', async t => {
+  const { run, handlers, store, time, saved, calls } = await setup(t)
+  const ready = barrier()
+  handlers.set('A', async () => {
+    if (calls.length === 6) ready.open()
+    await ready.wait
+    return [busy]
+  })
+  await Promise.all(Array.from({ length: 6 }, () => run()))
+  const key = routeKey(routes[0])
+  assert.equal(store.state.failures[key], 1)
+  assert.equal(store.state.pauses[key], undefined)
+  assert.equal(store.state.deadlines[key], time.now + 60_000)
+  assert.equal(store.state.stats[saved.id][key].errors, 6)
+  assert.equal(calls.filter(p => p === 'B').length, 6)
+  time.now += 60_000
+  await run()
+  assert.equal(store.state.failures[key], 2)
+  assert.equal(store.state.deadlines[key], time.now + 300_000)
+})
+
+test('late errors cannot re-pause a recovered route or overwrite more recent health', async t => {
+  const { run, store, handlers, calls, saved } = await setup(t)
+  const gate = barrier(), ready = barrier()
+  const key = routeKey(routes[0])
+  handlers.set('A', async () => {
+    if (calls.length === 1) { ready.open(); await gate.wait }
+    return [missing]
+  })
+  const slow = run()
+  await ready.wait
+  await run()
+  store.batchRelease([{ ...routes[0], expected: store.state.pauses[key].id }])
+  gate.open()
+  await slow
+  assert.equal(store.state.pauses[key], undefined)
+  assert.equal(store.state.failures[key], undefined)
+  assert.deepEqual(calls, ['A', 'A', 'B', 'B'])
+  assert.equal(store.state.stats[saved.id][key].errors, 2)
+})
+
+test('concurrency limits apply to dispatch and preview; full slots do not count as failures', async t => {
+  const { run, store, handlers, saved, models, router, calls } = await setup(t)
+  store.edit(1, { ...saved, routes: routes.slice(0, 2).map(r => ({ ...r, maxConcurrency: 1 })) }, models)
+  const a = barrier(), b = barrier(), gate = barrier()
+  handlers.set('A', async () => { a.open(); await gate.wait; return success })
+  handlers.set('B', async () => { b.open(); await gate.wait; return success })
+  const first = run()
+  await a.wait
+  try {
+    assert.equal((await router.snapshot()).preview[saved.id]?.provider, 'B')
+    const second = run()
+    await b.wait
+    assert.equal((await router.snapshot()).preview[saved.id], undefined)
+    const [end] = await run()
+    assert.ok(end.type === 'finish' && end.reason.kind === 'error' && end.reason.failure.code === 'ROUTER_BUSY')
+    assert.deepEqual(store.state.events, [])
+    assert.deepEqual(store.state.failures, {})
+    gate.open()
+    await second
+  } finally { gate.open(); await first }
+  assert.deepEqual(calls, ['A','B'])
+  assert.equal((await router.snapshot()).preview[saved.id].provider, 'A')
+})
+
+test('group order changes persist without modifying the route plan or progress', async t => {
+  const { store, models, saved, router, path } = await setup(t, 'round-robin')
+  store.edit(1, { ...group, name: 'Other', routes: [{ ...routes[1], maxConcurrency: 2 }] }, models)
+  const other = store.state.groups[1]
+  store.state.cursors[saved.id] = 1
+  const ids = [other.id, saved.id]
+  for (const bad of [[saved.id], [saved.id, saved.id], [saved.id, 'unknown']])
+    assert.throws(() => store.reorder(2, bad), InputError)
+  assert.throws(() => store.reorder(1, ids), InputError)
+  for (const n of [0, -1, 101, 1.5]) assert.throws(() => store.edit(2,
+    { ...other, routes: [{ ...routes[1], maxConcurrency: n }] }, models), InputError)
+  store.reorder(2, ids)
+  assert.deepEqual((await router.listModels()).map(g => g.id), ids)
+  const reloaded = new Store(path).state
+  assert.equal(reloaded.groups[0].routes[0].maxConcurrency, 2)
+  assert.equal(reloaded.cursors[saved.id], 1)
+  assert.equal(reloaded.revision, 3)
+})
+
+test('an overlapping hard failure can still pause a temporarily cooling route', async t => {
+  const { handlers, run, calls, store } = await setup(t)
+  const gate = barrier(), ready = barrier()
+  const key = routeKey(routes[0])
+  handlers.set('A', async () => {
+    if (calls.length === 1) { ready.open(); await gate.wait; return [missing] }
+    return [busy]
+  })
+  const delayed = run()
+  await ready.wait
+  await run()
+  assert.ok(store.state.deadlines[key])
+  gate.open()
+  await delayed
+  assert.equal(store.state.pauses[key]?.reason, 'missing')
+  assert.equal(store.state.failures[key], 1)
+  assert.equal(store.state.deadlines[key], undefined)
+})
+
+test('manual release fences a slow error even when another request has since failed', async t => {
+  const { handlers, time, calls, store, run } = await setup(t)
+  const gate = barrier(), ready = barrier()
+  const key = routeKey(routes[0])
+  handlers.set('A', async () => {
+    if (calls.length === 1) { ready.open(); await gate.wait; return [missing] }
+    return [busy]
+  })
+  const delayed = run()
+  await ready.wait
+  await run()
+  store.release(routes[0], store.state.deadlines[key])
+  time.now += 1000
+  await run()
+  gate.open()
+  await delayed
+  assert.equal(store.state.pauses[key], undefined)
+  assert.equal(store.state.failures[key], 1)
+  assert.equal(store.state.deadlines[key], time.now + 60000)
+  assert.deepEqual(calls, ['A','A','B','A','B','B'])
+})
+
+test('an empty agent attempt does not expose stray starts before handing off', async t => {
+  const { handlers, ctx, options, calls } = await setup(t)
+  handlers.set('A', () => [{ type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: ' ' }, stop])
+  await expectSuccess(ctx.llm.stream({ ...options, sessionId: 'empty' as GenerateOptions['sessionId'],
+    signal: new AbortController().signal, toolHistory: { tools: [], updates: [] } }))
+  assert.deepEqual(calls, ['A','B'])
+})
+
+test('deleting a snapshot of calls preserves other groups, new rows and all scheduling state', async t => {
+  const { store, saved, models, path, router, handlers, options, run } = await setup(t)
+  const other = { ...group, name: 'Other' }
+  store.edit(1, other, models)
+  const otherId = store.state.groups[1].id
+  handlers.set('A', () => [limited])
+  handlers.set('B', () => [missing])
+  await run()
+  const [successRow, errorRow, limitRow] = store.state.events
+  assert.equal(new Set(store.state.events.map(e => e.id)).size, 3)
+  await expectSuccess(router.stream({ ...options, model: otherId }))
+  const before = structuredClone(store.state)
+  const expected = before.events.filter(e => e.groupId !== saved.id)
+  assert.equal(expected.length, 1)
+  assert.throws(() => store.deleteEvents(2, saved.id, [successRow.id, expected[0].id]), InputError)
+  assert.throws(() => store.deleteEvents(2, saved.id, [limitRow.id, limitRow.id]), InputError)
+  assert.throws(() => store.deleteEvents(2, saved.id, []), InputError)
+  assert.throws(() => store.deleteEvents(1, saved.id, [errorRow.id]), InputError)
+  assert.deepEqual(store.state, before)
+  store.deleteEvents(2, saved.id, [errorRow.id])
+  assert.deepEqual(store.state, { ...before, events: [...expected, successRow, limitRow] })
+  store.deleteEvents(2, saved.id, [successRow.id, limitRow.id])
+  assert.deepEqual(new Store(path).state, { ...before, events: expected })
+})
+
+test('a merged row gets a fresh id even at the same timestamp; stale deletion is atomic', async t => {
+  const { store, saved, path, handlers, run } = await setup(t)
+  handlers.set('A', () => [busy])
+  await run()
+  const ids = store.state.events.map(e => e.id)
+  await run()
+  const [newest] = store.state.events
+  assert.equal(newest.count, 2)
+  assert.notEqual(newest.id, ids[0])
+  const before = structuredClone(store.state)
+  assert.throws(() => store.deleteEvents(1, saved.id, ids), InputError)
+  assert.deepEqual(store.state, before)
+  assert.deepEqual(new Store(path).state, before)
+  store.deleteEvents(1, saved.id, [newest.id])
+  assert.deepEqual(store.state.events, before.events.slice(1))
+  assert.deepEqual(store.state.stats, before.stats)
+})
+
+test('legacy records without IDs can be individually deleted after upgrade', async t => {
+  const { store, saved, path } = await setup(t)
+  const row = { ...routes[0], groupId: saved.id, kind: 'success', at: 1 }
+  writeFileSync(path, JSON.stringify({ ...store.state, events: [row, row] }))
+  const restored = new Store(path)
+  const [a, b] = restored.state.events
+  assert.ok(a.id && b.id && a.id !== b.id)
+  restored.deleteEvents(1, saved.id, [a.id])
+  assert.deepEqual(new Store(path).state.events, [b])
 })

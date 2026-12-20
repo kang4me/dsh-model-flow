@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { GenerateOptions, LlmFailure, LlmAdapter, LlmResolvedModelInfo, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { providerId, routeKey, stepsFor, type Attempt, type Candidate, type Efforts, type EventRow, type Group, type Model, type Route, type Snapshot, type Status } from './shared.js'
+import { candidateState, providerId, routeKey, stepsFor, type Attempt, type Candidate, type Efforts, type EventRow, type Group, type Model, type ProbeGuard, type ProbeResult, type Route, type Snapshot, type Status } from './shared.js'
 import { appendEvent, errorDetail } from './history.js'
 import { failurePlan, matchRule } from './cooldown.js'
 import { InputError, sameRouting, type Store } from './store.js'
@@ -11,6 +11,7 @@ type Runtime = Pick<LlmRuntime, 'listModels' | 'listProviders' | 'resolveModelIn
 type Catalog = { models: Model[]; unavailable: string[]; retryAt: number }
 type Usage = Extract<StreamChunk, { type: 'usage' }>['usage']
 type ResolvedEfforts = NonNullable<LlmResolvedModelInfo['reasoning']>['efforts']
+type Flight = { count: number; failure?: { at: number; prior: number; version: number } }
 type Finish = Extract<StreamChunk, { type: 'finish' }>
 
 function failure(code: string, message: string): Finish {
@@ -37,7 +38,9 @@ function identity({ provider, model }: Route): Route {
 export class Router implements LlmAdapter {
   private catalog?: Promise<Catalog>
   private retryTimer?: ReturnType<typeof setTimeout>
-  private active = new Map<string, number>()
+  private active = new Map<string, Flight>()
+  // Test requests consume capacity but never join a real call's failure wave.
+  private probes = new Map<string, number>()
   private pending = new WeakMap<AbortSignal, { group: Group; tried: Set<string>; next: Route; trace: Attempt[] }>()
 
   canRetry(signal: AbortSignal) {
@@ -103,10 +106,36 @@ export class Router implements LlmAdapter {
     return result
   }
 
-  async probe(route: Route) {
+  private inFlight(key: string) {
+    return (this.active.get(key)?.count ?? 0) + (this.probes.get(key) ?? 0)
+  }
+
+  async probe(route: Route, guard?: ProbeGuard): Promise<ProbeResult> {
     const model = (await this.directory()).models.find(m => m.provider === route?.provider && m.model === route?.model)
-    if (!model) throw new InputError('该模型不在当前目录中')
-    return probeModel(this.llm, model, this.store.state.settings.firstTokenSeconds)
+    if (!model) {
+      if (guard) return { ok: false, skipped: true, durationMs: 0, message: '目录缺失，跳过' }
+      throw new InputError('该模型不在当前目录中')
+    }
+    const key = routeKey(model)
+    const { deadlines, pauses, revision, groups, settings } = this.store.state
+    const status = { active: this.inFlight(key), pause: pauses[key], until: deadlines[key] }
+    const state = candidateState(guard ?? { enabled: true }, status, true, this.now())
+    const skip = (message: string) => ({ ok: false, skipped: true, durationMs: 0, message })
+    if (state === '验证中') return skip('正在验证恢复，跳过测试')
+    // Older single-probe clients have no group context. Respect any matching full slot.
+    if (state === '满载' || (!guard && groups.some(g => g.routes.some(r => routeKey(r) === key && this.full(r)))))
+      return skip('已达并发上限，跳过测试')
+    if (guard && (revision !== guard.revision || (guard.scope !== '单项' && state !== guard.scope)))
+      return skip('状态已变，跳过')
+
+    this.probes.set(key, (this.probes.get(key) ?? 0) + 1)
+    try {
+      return await probeModel(this.llm, model, settings.firstTokenSeconds)
+    } finally {
+      const remaining = this.probes.get(key)! - 1
+      if (remaining) this.probes.set(key, remaining)
+      else this.probes.delete(key)
+    }
   }
 
   async snapshot(refresh = false): Promise<Snapshot> {
@@ -117,7 +146,7 @@ export class Router implements LlmAdapter {
     for (const route of groups.flatMap(g => g.routes)) {
       const k = routeKey(route)
       const last = events.find(e => routeKey(e) === k && e.kind !== 'aborted')
-      status[k] = { active: this.active.get(k) ?? 0, until: deadlines[k], pause: pauses[k], failures: failures[k],
+      status[k] = { active: this.inFlight(k), until: deadlines[k], pause: pauses[k], failures: failures[k],
         error: deadlines[k] && last?.kind === 'error' ? last.code : undefined }
     }
     const ids = new Set(models.map(routeKey))
@@ -186,12 +215,16 @@ export class Router implements LlmAdapter {
     return { model, stream: (options: GenerateOptions) => this.dispatch(options, group, choices) }
   }
 
-  private available(route: Route) {
+  private full(route: Candidate) {
+    return !!route.maxConcurrency && this.inFlight(routeKey(route)) >= route.maxConcurrency
+  }
+
+  private available(route: Candidate) {
     const key = routeKey(route)
-    if (this.store.state.pauses[key]) return false
+    if (this.store.state.pauses[key] || this.full(route)) return false
     const until = this.store.state.deadlines[key]
     // Only one real request probes a route whose cooldown has just expired.
-    return !until || (until <= this.now() && !this.active.has(key))
+    return !until || (until <= this.now() && !this.inFlight(key))
   }
 
   private choose(group: Group, routes: Candidate[], tried: Set<string>, advance = true) {
@@ -203,8 +236,8 @@ export class Router implements LlmAdapter {
       const previous = scores[group.id] ?? {}
       const resume = Object.keys(previous).length === eligible.length && eligible.every(r => routeKey(r) in previous)
       const current: Record<string, number> = resume ? { ...previous } : {}
-      if (advance) scores[group.id] = current
       if (!eligible.length) return
+      if (advance) scores[group.id] = current
       let best = eligible[0]
       let total = 0
       for (const route of eligible) {
@@ -227,7 +260,10 @@ export class Router implements LlmAdapter {
     }
   }
 
-  private exhausted(routes: Route[], last?: LlmFailure) {
+  private exhausted(routes: Candidate[], last?: LlmFailure) {
+    if (routes.some(r => this.full(r) && !this.store.state.pauses[routeKey(r)] &&
+      !(this.store.state.deadlines[routeKey(r)] > this.now())))
+      return failure('ROUTER_BUSY', '模型调度：可用候选均已达到并发上限，请稍后重试')
     const times = routes.map(r => this.store.state.deadlines[routeKey(r)]).filter(t => t > this.now())
     if (times.length) {
       const earliest = Math.min(...times)
@@ -239,6 +275,7 @@ export class Router implements LlmAdapter {
       const detail = last ? '，最后错误：' + errorLabel(last) : ''
       return failure(last?.code ?? 'ROUTER_PAUSED', '模型调度：候选已暂停' + detail + '，请检查调用记录，修复后在「模型调度」中手动恢复')
     }
+    if (last) return failure(last.code, '模型调度：本次没有其他可用候选，最后错误：' + errorLabel(last))
     return failure('ROUTER_UNAVAILABLE', '模型调度：没有可用模型，请检查模型目录、启用状态或稍后重试')
   }
 
@@ -271,13 +308,16 @@ export class Router implements LlmAdapter {
     if (retry && !sameRouting(retry.group, group)) return yield failure('ROUTER_CHANGED', '调度配置已更新，请重新提交')
     const trace = retry?.trace ?? []
     const tried = retry?.tried ?? new Set<string>()
-    let route = retry && routes.some(r => routeKey(r) === routeKey(retry.next)) && this.available(retry.next)
+    let route = retry && routes.some(r => routeKey(r) === routeKey(retry.next) && this.available(r))
       ? retry.next : this.choose(group, routes, tried)
 
     while (route) {
       const key = routeKey(route)
       tried.add(key)
-      this.active.set(key, (this.active.get(key) ?? 0) + 1)
+      const version = this.store.recoveryVersion()
+      const flight: Flight = this.active.get(key) ?? { count: 0 }
+      flight.count++
+      this.active.set(key, flight)
       const started = this.now()
       const { firstTokenSeconds, idleSeconds } = this.store.state.settings
       let firstTokenMs: number | undefined
@@ -305,8 +345,8 @@ export class Router implements LlmAdapter {
           if (firstTokenMs === undefined && isOutput(chunk)) firstTokenMs = Math.max(0, this.now() - started)
           if (chunk.type === 'usage') usage = chunk.usage
           if (chunk.type === 'finish') { finish = chunk; break }
-          // pi-ai may emit usage before a 404/429. Never expose rejected attempts.
-          if (!signal || (!emitted && chunk.type === 'usage')) {
+          // Do not commit usage, empty block starts or whitespace from a rejected attempt.
+          if (!signal || firstTokenMs === undefined) {
             buffered.push(chunk)
             continue
           }
@@ -321,15 +361,16 @@ export class Router implements LlmAdapter {
         finish = failure(typeof error?.code === 'string' ? error.code : 'TRANSPORT',
           typeof error?.message === 'string' ? error.message : '上游调用异常')
       } finally {
-        const count = this.active.get(key)! - 1
-        if (count) this.active.set(key, count)
-        else this.active.delete(key)
+        if (--flight.count === 0) this.active.delete(key)
       }
 
-      const { deadlines, pauses, groups, settings, failures, events } = this.store.state
+      const { deadlines, providerDeadlines, pauses, groups, settings, failures, events } = this.store.state
       const at = this.now()
       const timing = { reasoningEffort, ...(firstTokenMs !== undefined && { firstTokenMs }) }
-      const event: EventRow = { groupId: group.id, ...route, ...timing, at, kind: 'success' }
+      const event: EventRow = { id: randomUUID(), groupId: group.id, ...route, ...timing, at, kind: 'success' }
+      if (firstTokenMs === undefined && finish.reason.kind !== 'error' && finish.reason.kind !== 'aborted')
+        finish = failure('EMPTY_RESPONSE', '模型已结束响应，但未返回有效内容')
+      const recovered = this.store.wasRecovered(key, version)
       const reason = finish.reason
       if (options.signal?.aborted) {
         event.kind = 'aborted'
@@ -339,44 +380,54 @@ export class Router implements LlmAdapter {
         event.detail = errorDetail(reason.failure.message) || event.code
         const rule = matchRule(settings.rules, route.provider, [event.code, reason.failure.code, reason.failure.message, event.detail].join('\n'))
         if (rule) event.rule = rule.keyword
-        const prior = settings.adaptive ? failures[key] ?? 0 : 0
+        // Overlapping requests share the first failure's cooldown step, not its statistics.
+        const wave = flight.failure && !this.store.wasRecovered(key, flight.failure.version) ? flight.failure : undefined
+        const prior = settings.adaptive ? wave?.prior ?? failures[key] ?? 0 : 0
         const steps = stepsFor(group)
-        const seconds = settings.adaptive ? steps[prior] ?? group.fallbackSeconds : group.fallbackSeconds
-        const decision = failurePlan(reason.failure, at, seconds, rule)
+        const seconds = settings.adaptive ? steps[Math.min(prior, steps.length - 1)] : group.fallbackSeconds
+        const decision = failurePlan(reason.failure, at, wave ? 0 : seconds, rule)
         event.kind = decision.kind
-        // The sixth consecutive failure stops automatic retries, even for a timed rule.
-        const policy = prior >= steps.length ? 'exhausted' : decision.policy
-        if (settings.adaptive) failures[key] = Math.min(prior + 1, steps.length + 1)
-        if (typeof policy === 'string') {
-          event.pause = policy
-          if (groups.some(g => g.routes.some(r => routeKey(r) === key))) {
-            pauses[key] = { reason: policy, id: randomUUID() }
-            delete deadlines[key]
+        if (rule?.scope === 'provider') event.providerScope = true
+        if (decision.skipOnce) {
+          // The tried set follows this request across partial-stream retries, never across calls.
+          event.skipOnce = true
+          if (event.providerScope) {
+            for (const r of group.routes) if (r.provider === route.provider) tried.add(routeKey(r))
           }
-        } else if (!pauses[key]) {
-          event.until = deadlines[key] = Math.max(policy ?? at + seconds * 1000, deadlines[key] ?? 0)
-        }
-        if (rule?.scope === 'provider') {
-          event.providerScope = true
-          // Only the attempted model accrues failures. Preserve unrelated pauses and longer deadlines.
-          for (const sibling of groups.flatMap(g => g.routes)) {
-            if (sibling.provider !== route.provider) continue
-            const other = routeKey(sibling)
-            if (other === key || pauses[other]) continue
-            if (typeof decision.policy === 'string') {
-              pauses[other] = { reason: decision.policy, id: randomUUID() }
-              delete deadlines[other]
+        } else if (!recovered) {
+          const targets = new Set<string>()
+          for (const g of groups) for (const r of g.routes) {
+            if (r.provider === route.provider && (event.providerScope || r.model === route.model)) targets.add(routeKey(r))
+          }
+          if (!wave && targets.has(key)) {
+            flight.failure = { prior, at, version }
+            if (settings.adaptive) failures[key] = prior + 1
+          }
+          for (const target of targets) {
+            if (this.store.wasRecovered(target, version) || pauses[target]) continue
+            // Only the model that actually failed can exhaust its own ladder.
+            const policy = target === key && prior >= steps.length && !group.repeatLastCooldown
+              ? 'exhausted' : decision.policy
+            if (typeof policy === 'string') {
+              pauses[target] = { reason: policy, id: randomUUID() }
+              delete deadlines[target]
+              delete providerDeadlines[target]
             } else {
-              deadlines[other] = Math.max(decision.policy ?? at + seconds * 1000, deadlines[other] ?? 0)
+              const until = policy ?? (wave?.at ?? at) + seconds * 1000
+              deadlines[target] = Math.max(until, deadlines[target] ?? 0)
+              if (decision.providerReset) providerDeadlines[target] = Math.max(until, providerDeadlines[target] ?? 0)
             }
           }
+          if (pauses[key]) event.pause = pauses[key].reason
+          else if (deadlines[key]) event.until = deadlines[key]
         }
         if (groups.some(g => sameRouting(group, g))) {
           event.next = this.choose(group, routes, tried)
           if (!event.next) finish = this.exhausted(routes, reason.failure)
         } else finish = failure('ROUTER_CHANGED', '调度配置已更新，请重新提交')
-      } else if (!pauses[key] && !(deadlines[key] > at)) {
+      } else if (!recovered && !pauses[key] && !(deadlines[key] > at)) {
         delete deadlines[key]
+        delete providerDeadlines[key]
         delete failures[key]
       }
 

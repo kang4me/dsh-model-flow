@@ -1,7 +1,7 @@
 export const providerId = 'dsh-model-flow'
 export const endpoint = '/api/dsh-model-flow/state'
 export type Route = { provider: string; model: string }
-export type Candidate = Route & { enabled: boolean; weight?: number; reasoningEffort?: string }
+export type Candidate = Route & { enabled: boolean; weight?: number; maxConcurrency?: number; reasoningEffort?: string }
 export type Effort = { id: string; name: string }
 export type Efforts = Record<string, Effort[]>
 export type Model = Route & { name: string; providerName: string }
@@ -11,9 +11,10 @@ export type Group = {
   strategy: 'priority' | 'round-robin' | 'weighted-round-robin'
   fallbackSeconds: number
   cooldownSteps?: number[]
+  repeatLastCooldown?: boolean
   routes: Candidate[]
 }
-export type GroupCooldown = Pick<Group, 'id' | 'fallbackSeconds' | 'cooldownSteps'>
+export type GroupCooldown = Pick<Group, 'id' | 'fallbackSeconds' | 'cooldownSteps' | 'repeatLastCooldown'>
 export const defaultSteps = [60, 300, 600, 1800, 3600]
 
 export function stepsFor(group: Group): number[] {
@@ -30,7 +31,7 @@ export type Rule = {
   provider: string
   keyword: string
   scope?: 'model' | 'provider'
-  action: 'pause' | 'cooldown' | 'tomorrow'
+  action: 'pause' | 'cooldown' | 'tomorrow' | 'skip'
   seconds?: number
   time?: string
 }
@@ -42,7 +43,7 @@ export const ruleTemplates: (Rule & { name: string })[] = [
 ]
 export type SettingsConfig = { adaptive: boolean; firstTokenSeconds: number; idleSeconds?: number; rules: Rule[] }
 export type FlowConfig = { version: 1; groups: Group[]; settings: SettingsConfig }
-export type ProbeResult = { ok: boolean; durationMs: number; message: string }
+export type ProbeResult = { ok: boolean; skipped?: boolean; durationMs: number; message: string }
 export const pauseLabels = { exhausted: '连续失败 6 次', custom: '规则暂停', quota: '额度耗尽', restricted: '账号受限', missing: '模型不存在' } as const
 export type PauseReason = keyof typeof pauseLabels
 export type Pause = { id: string; reason: PauseReason }
@@ -51,7 +52,9 @@ export type Status = { active: number; until?: number; error?: string; pause?: P
 type Timing = { firstTokenMs?: number; reasoningEffort?: string }
 export type Attempt = Route & Timing & { kind: 'success' | 'limit' | 'error' | 'aborted'; durationMs: number; code?: string }
 export type EventRow = Route & Timing & {
+  id: string
   providerScope?: boolean
+  skipOnce?: boolean
   groupId: string
   at: number
   kind: Attempt['kind']
@@ -115,10 +118,12 @@ export type Snapshot = {
 export interface RouterApi {
   saveSettings(settings: SettingsConfig, revision: number, cooldown?: GroupCooldown): Promise<Snapshot>
   importConfig(config: FlowConfig, revision: number): Promise<Snapshot>
+  deleteEvents(groupId: string, ids: string[], revision: number): Promise<Snapshot>
   resetStats(groupId: string, revision: number): Promise<Snapshot>
   efforts(routes: Route[]): Promise<Efforts>
-  probe(route: Route): Promise<ProbeResult>
+  probe(route: Route, guard?: ProbeGuard): Promise<ProbeResult>
   read(refresh: boolean): Promise<Snapshot>
+  reorder(ids: string[], revision: number): Promise<Snapshot>
   save(group: Group, revision: number): Promise<Snapshot>
   batchRelease(items: PausedRoute[]): Promise<Snapshot>
   release(route: Route, expected: number | string): Promise<Snapshot>
@@ -127,4 +132,31 @@ export interface RouterApi {
 
 export function routeKey(route: Route): string {
   return JSON.stringify([route.provider, route.model])
+}
+
+// Keep health counts, the test scope and the last check before a probe in sync.
+export const probeScopes = ['可用', '冷却', '暂停', '禁用'] as const
+export type ProbeScope = typeof probeScopes[number]
+export type ProbeGuard = Pick<Candidate, 'enabled' | 'maxConcurrency'> & { scope: ProbeScope | '单项'; revision: number }
+
+export function candidateState(route: Pick<Candidate, 'enabled' | 'maxConcurrency'>, status: Status | undefined,
+  known: boolean, now: number) {
+  if (!known) return '异常'
+  const active = status?.active ?? 0
+  if (route.maxConcurrency && active >= route.maxConcurrency) return '满载'
+  // A shared recovery check takes precedence over this group's local switch.
+  if (status?.until && status.until <= now && active) return '验证中'
+  if (!route.enabled) return '禁用'
+  if (status?.pause) return '暂停'
+  if (status?.until && status.until > now) return '冷却'
+  return '可用'
+}
+
+export function latestSuccess(routes: Route[], stats?: Record<string, RouteStats>) {
+  let latest: { route: Route; at: number } | undefined
+  for (const route of routes) {
+    const at = stats?.[routeKey(route)]?.lastSuccessAt
+    if (at !== undefined && (!latest || at > latest.at)) latest = { route, at }
+  }
+  return latest
 }

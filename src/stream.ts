@@ -8,7 +8,7 @@ export function isOutput(chunk: StreamChunk) {
   switch (chunk.type) {
     case 'text-delta':
     case 'reasoning-delta': return !!chunk.text.trim()
-    case 'tool-call-delta': return !!(chunk.name || chunk.argumentsDelta.trim())
+    case 'tool-call-delta': return !!(chunk.name?.trim() || chunk.argumentsDelta.trim())
     case 'block-end': return !('text' in chunk.block) || !!chunk.block.text.trim()
     default: return false
   }

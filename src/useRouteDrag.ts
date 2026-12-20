@@ -1,23 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes } from 'react'
+import { insertionGap } from './routeOrder.js'
 
-// Find the gap before the first row whose midpoint is below the pointer.
-// Rows can have different heights, including when an error wraps onto two lines.
-function gapAt(list: HTMLOListElement, x: number, y: number) {
-  const box = list.getBoundingClientRect()
-  if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return null
-  // Hit test the untransformed layout, not the neighbours sliding under the pointer.
-  const localY = y - box.top + list.scrollTop
-  let low = 0, high = list.children.length
-  while (low < high) {
-    const mid = (low + high) >>> 1
-    const row = list.children[mid] as HTMLElement
-    if (localY < row.offsetTop + row.offsetHeight / 2) high = mid
-    else low = mid + 1
-  }
-  return low
-}
-
-export function useRouteDrag(move: (from: number, to: number) => void) {
+export function useRouteDrag(kind: 'candidate' | 'group', move: (from: number, to: number) => void) {
   const listRef = useRef<HTMLOListElement>(null)
   const cancel = useRef<() => void>(undefined)
   const [drag, setDrag] = useState<{ source: number; insert: number | null }>()
@@ -67,7 +51,7 @@ export function useRouteDrag(move: (from: number, to: number) => void) {
         preview.className = 'mf-drag-preview'
         preview.setAttribute('aria-hidden', 'true')
         preview.style.cssText = 'position:absolute;pointer-events:none;z-index:5;white-space:nowrap'
-        list.closest('main')?.append(preview)
+        list.closest('dialog, main')?.append(preview)
         preview.style.visibility = 'hidden'
         let frame = 0, x = startX, y = startY
         let started = false
@@ -95,10 +79,20 @@ export function useRouteDrag(move: (from: number, to: number) => void) {
         }
         cancel.current = finish
 
+        const position = (x: number, y: number) => {
+          const box = list.getBoundingClientRect()
+          const inside = x >= box.left && x < box.right && y >= box.top && y < box.bottom
+          const height = row.offsetHeight
+          const top = Math.max(0, Math.min(y - offset - box.top, box.height - height))
+          const slot = inside ? insertionGap(list.children as HTMLCollectionOf<HTMLElement>, y - box.top + list.scrollTop,
+            kind === 'candidate' ? { source, top: top + list.scrollTop } : undefined) : null
+          return { box, top, height, slot }
+        }
+
         function draw() {
           frame = 0
-          if (!list || !handle.isConnected) return finish()
-          const slot = gapAt(list, x, y)
+          if (!list || !handle.isConnected || list.children[source] !== row) return finish()
+          const { box, top, height, slot } = position(x, y)
           const insert = slot === source || slot === source + 1 ? null : slot
           if (insert !== last) {
             last = insert
@@ -106,9 +100,6 @@ export function useRouteDrag(move: (from: number, to: number) => void) {
             preview.style.visibility = insert === null ? 'hidden' : 'visible'
             if (insert !== null) preview.textContent = '移至第 ' + (insert > source ? insert : insert + 1) + ' 位'
           }
-          const box = list.getBoundingClientRect()
-          const height = row.offsetHeight
-          const top = Math.max(0, Math.min(y - offset - box.top, box.height - height))
           const parent = preview.offsetParent as HTMLElement | null
           if (parent && insert !== null) {
             const bounds = parent.getBoundingClientRect()
@@ -141,7 +132,8 @@ export function useRouteDrag(move: (from: number, to: number) => void) {
         }, opts)
         document.addEventListener('pointerup', event => {
           if (event.pointerId !== pointerId) return
-          const slot = started ? gapAt(list, event.clientX, event.clientY) : null
+          const slot = started && handle.isConnected && list.children[source] === row
+            ? position(event.clientX, event.clientY).slot : null
           finish()
           if (slot !== null && slot !== source && slot !== source + 1)
             move(source, slot > source ? slot - 1 : slot)
@@ -150,7 +142,7 @@ export function useRouteDrag(move: (from: number, to: number) => void) {
         handle.addEventListener('pointercancel', finish, opts)
         window.addEventListener('blur', finish, { signal: listeners.signal })
         document.addEventListener('keydown', event => {
-          if (event.key === 'Escape') { event.stopPropagation(); finish() }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish() }
         }, opts)
       },
     }

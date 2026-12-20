@@ -11,6 +11,7 @@ import { InputError, Store } from '../src/store.js'
 
 const routes = ['A', 'B', 'C'].map((provider, i) => ({ provider, model: 'flash', weight: [5, 3, 2][i], enabled: true }))
 const stop: StreamChunk = { type: 'finish', reason: { kind: 'stop' } }
+const success: StreamChunk[] = [{ type: 'text-delta', index: 0, text: 'OK' }, stop]
 const busy: StreamChunk = { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: 'busy' } } }
 
 async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
@@ -22,7 +23,7 @@ async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
   t.after(async () => { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
   const calls: string[] = []
   const reads: string[] = []
-  const upstream = { now: 1800000000000, offline: false, first: (): StreamChunk[] => [stop] }
+  const upstream = { now: 1800000000000, offline: false, first: (): StreamChunk[] => success }
   class Adapter extends LlmAdapter {
     async listModels(provider: string) {
       reads.push(provider)
@@ -32,7 +33,7 @@ async function setup(t: TestContext, strategy: Group['strategy'] = 'priority') {
     }
     async *stream({ provider, model }: GenerateOptions) {
       calls.push(provider)
-      yield* provider === 'A' && model === 'flash' ? upstream.first() : [stop]
+      yield* provider === 'A' && model === 'flash' ? upstream.first() : success
     }
   }
   ctx.llm.registerAdapter(['A', 'B', 'C'], new Adapter())
@@ -103,7 +104,7 @@ test('a partial stream retry allows a rename but never redirects to changed targ
     const { calls, upstream, run, edit } = await setup(t)
     const turn = { signal: new AbortController().signal, sessionId: 'session' as GenerateOptions['sessionId'],
       toolHistory: { tools: [], updates: [] } }
-    upstream.first = () => [{ type: 'block-start', index: 0, blockType: 'text' }, busy]
+    upstream.first = () => [{ type: 'block-start', index: 0, blockType: 'text' }, success[0], busy]
     const first = await run(undefined, turn)
     assert.ok(first?.type === 'finish' && first.reason.kind === 'error' && first.reason.failure.code === 'ROUTER_FAILOVER')
     edit(changed ? { routes: [routes[2]] } : { name: 'Renamed' })
@@ -162,6 +163,25 @@ async function account(t: TestContext, rule: Pick<Rule, 'scope' | 'action' | 'se
   store.saveSettings(store.state.revision, { ...store.state.settings, rules: [{ provider: 'A', keyword: 'busy', ...rule }] })
   upstream.first = () => [busy]
   return fixture
+}
+
+for (const scope of ['model', 'provider'] as const) {
+  test('skip once applies only to the current request and ' + scope + ' scope', async t => {
+    const { run, calls, store, router } = await account(t, { scope, action: 'skip' })
+    const [main, other] = store.state.groups
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await run(), stop)
+      assert.deepEqual(calls.slice(-2), ['A', scope === 'provider' ? 'B' : 'A'])
+    }
+    const snapshot = await router.snapshot()
+    assert.equal(snapshot.preview[main.id].model, 'flash')
+    assert.equal(snapshot.preview[other.id].model, 'mini')
+    assert.equal(snapshot.events[1].skipOnce, true)
+    assert.equal(snapshot.stats[main.id][routeKey(routes[0])].calls, 2)
+    assert.deepEqual(store.state.failures, {})
+    assert.deepEqual(store.state.deadlines, {})
+    assert.deepEqual(store.state.pauses, {})
+  })
 }
 
 test('the default model scope leaves the next model on the same provider eligible', async t => {

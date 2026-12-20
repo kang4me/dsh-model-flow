@@ -35,7 +35,10 @@ async function setup(t: TestContext) {
     async *stream({ provider, reasoningEffort }: GenerateOptions): AsyncGenerator<StreamChunk> {
       calls.push([provider, reasoningEffort])
       if (provider === 'A') yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: 'busy' } } }
-      else yield { type: 'finish', reason: { kind: 'stop' } }
+      else {
+        yield { type: 'text-delta', index: 0, text: 'OK' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
     }
   }
   ctx.llm.registerAdapter(['A', 'B', 'plain', 'broken', 'offline'], new Upstream())
@@ -48,7 +51,7 @@ async function setup(t: TestContext) {
     const chunks = []
     for await (const chunk of ctx.llm.stream({ provider: providerId, model: saved.id, messages: [],
       reasoningEffort: effort ? ReasoningEffortId(effort) : undefined })) chunks.push(chunk)
-    assert.deepEqual(chunks, [{ type: 'finish', reason: { kind: 'stop' } }])
+    assert.deepEqual(chunks, [{ type: 'text-delta', index: 0, text: 'OK' }, { type: 'finish', reason: { kind: 'stop' } }])
   }
   return { run, router, store, saved, models, path, calls, supported }
 }

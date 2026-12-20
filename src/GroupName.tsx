@@ -5,11 +5,12 @@ type Props = {
   group: Group
   groups: Group[]
   locked: boolean
+  order?: () => void
   rename: (name: string) => void
   select: (id: string) => void
 }
 
-export function GroupName({ group, groups, locked, rename, select }: Props) {
+export function GroupName({ group, groups, locked, rename, select, order }: Props) {
   const id = useId()
   const input = useRef<HTMLInputElement>(null)
   const [index, setIndex] = useState(-1)
@@ -56,12 +57,16 @@ export function GroupName({ group, groups, locked, rename, select }: Props) {
         onMouseDown={e => e.preventDefault()} onClick={() => open ? setIndex(-1) : show(Math.max(0, selected))}>
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden><path d="m4 6 4 4 4-4" stroke="currentColor" fill="none" strokeWidth="1.5"/></svg>
       </button>}
-      {open && <div id={id + '-list'} role="listbox" className="mf-group-list">
+      {open && <div className="mf-group-list">
+        <div id={id + '-list'} role="listbox">
         {groups.map((g, i) => <div key={g.id} role="option" aria-selected={g.id === group.id}
           id={id + '-' + i} className={i === index ? 'mf-highlight' : ''}
           onMouseDown={e => e.preventDefault()} onClick={() => choose(i)}>
           <span>{g.name}</span>{g.id === group.id && <span aria-hidden>✓</span>}
         </div>)}
+        </div>
+        {groups.length > 1 && order && <button className="mf-plain" onMouseDown={e => e.preventDefault()}
+          onClick={() => { setIndex(-1); order() }}>调度组排序</button>}
       </div>}
     </div>
   </div>
