@@ -6,11 +6,12 @@ import { History } from './CallHistory.js'
 import { Dialog, GroupOrder, Limit, More, TestAll } from './Tools.js'
 import { EffortSelect, useEfforts } from './Effort.js'
 import { useRouteDrag } from './useRouteDrag.js'
-import { candidateState, defaultSteps, latestSuccess, pauseLabels, routeKey,
+import { ProbeEpoch, copyGroupDraft, newGroupDraft, readyStatusText, runSingleProbe, type ProbeBanner } from './panelState.js'
+import { candidateState, latestSuccess, pauseLabels, routeKey,
   type EventRow, type Candidate, type Group, type Model, type Route, type RouterApi, type Snapshot, type Status } from './shared.js'
 import './panel.css'
 
-const blank: Group = { id: '', name: '', strategy: 'priority', fallbackSeconds: defaultSteps[0], routes: [] }
+const blank: Group = newGroupDraft()
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const label = (r: Route) => r.provider + ' / ' + r.model
 
@@ -58,10 +59,9 @@ function State({ status, enabled, missing, next, release, cap }: {
   if (missing) return <span className="mf-warn">{missing}</span>
   const active = status?.active ?? 0
   if (cap && active >= cap) return <span className="mf-warn">满载 {active}/{cap}</span>
-  if (cap) return <span className="mf-ok">{next ? '下一位' : until ? '待验证' : active ? '使用中' : '可用'} · {active}/{cap}</span>
-  if (status?.active) return <span className="mf-active">使用中 × {status.active}{next && ' · 下一位'}</span>
-  if (until) return <span className="mf-warn">待验证{next && ' · 下一位'}{failures && <small>{failures}</small>}</span>
-  return <span className="mf-ok">{next ? '下一位' : '可用'}</span>
+  const view = readyStatusText(status, next, cap)
+  const tone = view.tone === 'warn' ? 'mf-warn' : view.tone === 'active' ? 'mf-active' : 'mf-ok'
+  return <span className={tone}>{view.text}{view.detail && <small>{view.detail}</small>}</span>
 }
 
 function Identity({ route, model }: { route: Route; model?: Model }) {
@@ -160,7 +160,8 @@ export function Panel({ api }: { api: RouterApi }) {
   const [id, setId] = useState('')
   const [draft, setDraft] = useState<{ group: Group; revision: number }>()
   const [settings, setSettings] = useState<{ seed?: EventRow }>()
-  const [probe, setProbe] = useState<{ key: string; text?: string; ok?: boolean }>()
+  const [probe, setProbe] = useState<ProbeBanner>()
+  const [probeEpoch] = useState(() => new ProbeEpoch())
   const [catalogVersion, setCatalogVersion] = useState(0)
   const [tool, setTool] = useState<{ action: 'limit' | 'replace'; key: string } | 'order' | 'probes'>()
   const [focusRoute, setFocusRoute] = useState<Route>()
@@ -255,11 +256,25 @@ export function Panel({ api }: { api: RouterApi }) {
     setDeleting(false)
   }
 
+  function startNew() {
+    if (!data) return
+    probeEpoch.invalidate()
+    setProbe(undefined)
+    setFocusRoute(undefined)
+    setTool(undefined)
+    setDeleting(false)
+    setError('')
+    setToast(undefined)
+    setDraft({ group: newGroupDraft(), revision: data.revision })
+  }
+
+  function clearProbe() {
+    probeEpoch.invalidate()
+    setProbe(undefined)
+  }
+
   function duplicate() {
-    const prefix = group.name.slice(0, 54).trimEnd() + ' 副本'
-    let name = prefix
-    for (let i = 2; groups.some(g => g.name === name); i++) name = prefix + ' ' + i
-    change({ id: '', name })
+    change(copyGroupDraft(group, groups))
   }
 
   function setStrategy(strategy: Group['strategy']) {
@@ -277,6 +292,7 @@ export function Panel({ api }: { api: RouterApi }) {
 
   function select(next: string) {
     if (next !== group.id) setFocusRoute(undefined)
+    clearProbe()
     setTool(undefined)
     setId(next)
     setDraft(undefined)
@@ -284,19 +300,11 @@ export function Panel({ api }: { api: RouterApi }) {
     setError('')
   }
 
-  async function testRoute({ provider, model, enabled, maxConcurrency }: Candidate) {
+  async function testRoute(route: Candidate) {
     if (!data) return
-    const pending = { key: routeKey({ provider, model }) }
-    setProbe(pending)
-    try {
-      const result = await api.probe({ provider, model }, {
-        scope: '单项', enabled, maxConcurrency, revision: draft?.revision ?? data.revision,
-      })
-      const message = result.ok ? '测试成功' : result.message
-      setProbe({ ...pending, ok: result.ok, text: result.skipped ? message : message + ' · ' + result.durationMs + ' ms' })
-    } catch (err) {
-      setProbe({ ...pending, ok: false, text: String(err) })
-    }
+    await runSingleProbe(probeEpoch, probeEpoch.next(), route, {
+      scope: '单项', enabled: route.enabled, maxConcurrency: route.maxConcurrency, revision: draft?.revision ?? data.revision,
+    }, (target, guard) => api.probe(target, guard), setProbe)
   }
 
   async function applyUpdate(update: Promise<Snapshot>, message: string, onSaved?: (snapshot: Snapshot) => void) {
@@ -389,7 +397,7 @@ export function Panel({ api }: { api: RouterApi }) {
             onClick={() => run('save')}>保存<span>更改</span></button>
         </>}
         {!!groups.length && <button disabled={locked} aria-label="新建调度组" title="新建调度组"
-          onClick={() => change(blank)}>＋<span> 新建调度组</span></button>}
+          onClick={startNew}>＋<span> 新建调度组</span></button>}
         <button className="mf-plain mf-gear" aria-label="设置" title={draft ? '请先保存或取消编辑' : '设置'}
           disabled={!data || locked} onClick={() => setSettings({})}>
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
@@ -411,10 +419,11 @@ export function Panel({ api }: { api: RouterApi }) {
               setId(group.id)
             }} />}
           {tool === 'probes' && <TestAll api={api} models={models} routes={routes}
-            status={data.status} revision={draft?.revision ?? data.revision} close={() => setTool(undefined)} />}
+            status={data.status} revision={draft?.revision ?? data.revision}
+            onStart={clearProbe} close={() => setTool(undefined)} />}
           {typeof tool === 'object' && tool.action === 'limit' && target >= 0 &&
             <Limit route={routes[target]} close={() => setTool(undefined)} update={maxConcurrency => updateRoute(target, { maxConcurrency })} />}
-          <GroupName key={group.id} group={group} order={saved && !locked ? () => setTool('order') : undefined} groups={groups} locked={!!draft && !!group.id}
+          <GroupName key={group.id} group={group} order={saved && !locked ? () => setTool('order') : undefined} groups={groups} locked={!!draft}
             rename={name => change({ name })} select={select} />
           <div className="mf-options-mode" role="group" aria-label="调度策略">
             <button title="从上到下，冷却结束自动回切" aria-pressed={!rotating}
@@ -448,7 +457,7 @@ export function Panel({ api }: { api: RouterApi }) {
               最近成功：{models.get(routeKey(recent.route))?.providerName || recent.route.provider}</small>}
           </div>}
           {!!routes.length && <button className="mf-plain mf-batch" disabled={testing || !!conflict}
-            onClick={() => setTool('probes')}>批量测试</button>}
+            onClick={() => { clearProbe(); setTool('probes') }}>批量测试</button>}
           <BatchRelease data={data} locked={locked}
             onRelease={items => applyUpdate(api.batchRelease(items), '已恢复 ' + items.length + ' 个模型')} />
           <Picker key={group.id + (typeof tool === 'object' && tool.action === 'replace' ? tool.key : '')}

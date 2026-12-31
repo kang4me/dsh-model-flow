@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-flow",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "description": "ModelFlow 模型调度 · 多平台轮询、按规则切换与调用统计",
   "icon": "./assets/icon.png",
   "author": "kang4me",
@@ -24,7 +24,7 @@
     "cordis.patch.yml"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.2 <0.4.0"
+    "dsh": ">=0.3.0-rc.2 <0.4.0 || >=0.4.0-rc.2 <0.5.0-0"
   },
   "dsh": {
     "bundle": {

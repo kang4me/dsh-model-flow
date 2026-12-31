@@ -12,8 +12,8 @@ interface Host {
   inject(keys: string[], fn: (ctx: Host) => void): void
   effect(start: () => () => void, label: string): void
   on(event: 'llm/models-updated' | 'llm/adapters-updated', fn: (provider?: string) => void): void
-  on(event: 'agent/request-error', fn: (
-    info: { provider: string; failure: { code: string }; signal: AbortSignal },
+  on(event: 'agent/request-finish', fn: (
+    info: { config: { provider: string }; reason: { kind: string; failure?: { code?: string } }; signal: AbortSignal },
     next: () => Promise<unknown>) => Promise<unknown>): void
   emit(event: 'llm/models-updated', provider: string): void
 }
@@ -26,8 +26,11 @@ export function apply(ctx: Host) {
   const router = new Router(ctx.llm, store)
   ctx.llm.registerAdapter([providerId], router)
   ctx.effect(() => () => router.invalidate(), 'catalog retry')
-  ctx.on('agent/request-error', async ({ provider, failure, signal }, next) => {
-    if (provider === providerId && failure.code === 'ROUTER_FAILOVER' && router.canRetry(signal))
+  // Harness >=0.3.0-rc.4 emits agent/request-finish for every attempt outcome.
+  // Only re-send our partial-stream handoff on a failed attempt, never on success.
+  ctx.on('agent/request-finish', async ({ config, reason, signal }, next) => {
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
+    if (config.provider === providerId && reason.failure?.code === 'ROUTER_FAILOVER' && !signal.aborted && router.canRetry(signal))
       return { kind: 'retry' }
     return next()
   })
@@ -83,6 +86,8 @@ export function apply(ctx: Host) {
         } catch (error) {
           if (error instanceof InputError || error instanceof SyntaxError)
             return Response.json({ error: error instanceof InputError ? error.message : '无效的 JSON' }, { status: 400 })
+          // Keep response details redacted, but never lose the server-side stack trace.
+          console.error('[dsh-model-flow] 接口处理异常:', error)
           return Response.json({ error: '调度数据读写失败，请检查配置目录' }, { status: 500 })
         }
       },

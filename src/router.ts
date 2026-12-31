@@ -450,7 +450,7 @@ export class Router implements LlmAdapter {
       }
       if (emitted && signal) {
         // The loop settles the failed stream as assistant/attempt (no tools run)
-        // before agent/request-error re-enters the same step on the next route.
+        // before agent/request-finish re-enters the same step on the next route.
         this.pending.set(signal, { group, tried, next: event.next, trace })
         yield failure('ROUTER_FAILOVER', '模型输出中断，正在切换到下一个候选模型')
         return

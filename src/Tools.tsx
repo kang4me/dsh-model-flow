@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { candidateState, probeScopes, routeKey, type ProbeScope, type Status,
   type Candidate, type Group, type Model, type Route, type RouterApi } from './shared.js'
+import { ProbeEpoch, runBatchProbes, type BatchRow } from './panelState.js'
 import { useRouteDrag } from './useRouteDrag.js'
 import './tools.css'
 
@@ -104,15 +105,15 @@ export function More({ route, testing, missing, saved, probe, replace, limit, hi
 
 const scopeNames = { 可用: '可用', 冷却: '冷却中', 暂停: '已暂停', 禁用: '已禁用' }
 
-export function TestAll({ routes, models, status, revision, api, close }: {
+export function TestAll({ routes, models, status, revision, api, close, onStart }: {
   routes: Candidate[]; models: Map<string, Model>; status: Record<string, Status>; revision: number
-  api: RouterApi; close: () => void
+  api: RouterApi; close: () => void; onStart?: () => void
 }) {
   const [scopes, setScopes] = useState<ProbeScope[]>(['可用'])
-  const [rows, setRows] = useState<Record<string, { text: string; ok?: boolean; skipped?: boolean }>>({})
+  const [rows, setRows] = useState<Record<string, BatchRow>>({})
   const [running, setRunning] = useState(false)
-  const stop = useRef(false)
-  useEffect(() => () => { stop.current = true }, [])
+  const [epoch] = useState(() => new ProbeEpoch())
+  useEffect(() => () => { epoch.invalidate() }, [epoch])
 
   const now = Date.now()
   const eligible = routes.flatMap<{ route: Candidate; scope: ProbeScope }>(route => {
@@ -125,27 +126,16 @@ export function TestAll({ routes, models, status, revision, api, close }: {
   const targets = batch ?? eligible.filter(item => scopes.includes(item.scope))
 
   async function run() {
+    onStart?.()
+    const token = epoch.next()
     setBatch(targets)
     setRunning(true)
-    stop.current = false
-    let index = 0
-    async function worker() {
-      while (!stop.current && index < targets.length) {
-        const { route, scope } = targets[index++]
-        const { provider, model, enabled, maxConcurrency } = route
-        const key = routeKey(route)
-        setRows(prev => ({ ...prev, [key]: { text: '测试中…' } }))
-        try {
-          const { ok, durationMs, message, skipped } = await api.probe({ provider, model }, { scope, revision, enabled, maxConcurrency })
-          const text = skipped ? message : message + ' · ' + durationMs + ' ms'
-          setRows(prev => ({ ...prev, [key]: { ok, skipped, text } }))
-        } catch (err) {
-          setRows(prev => ({ ...prev, [key]: { ok: false, text: String(err) } }))
-        }
-      }
+    try {
+      await runBatchProbes(targets, epoch, token, revision, (route, guard) => api.probe(route, guard),
+        (key, row) => setRows(prev => ({ ...prev, [key]: row })), () => setRows({}))
+    } finally {
+      if (epoch.current(token)) setRunning(false)
     }
-    await Promise.all([worker(), worker()])
-    setRunning(false)
   }
   const progress = Object.values(rows)
   const success = progress.filter(r => r.ok).length
